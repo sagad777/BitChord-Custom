@@ -1,0 +1,194 @@
+name: BitChord Custom
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Network mode
+        type: choice
+        options: [dpi, direct]
+        default: dpi
+        required: true
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      MODE: ${{ inputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: kushagrasinghx/BitChord
+          ref: 06b658585891248bb7dafa117000b22540a96673
+          path: b
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: romanvht/ByeByeDPI
+          ref: 0815998d9ed00b9a4e44fde3642a7110b166d8fe
+          path: d
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: hufrea/byedpi
+          ref: ba532298de7b28cfe854aea83d061369d13ca290
+          path: core
+          persist-credentials: false
+      - name: Apply source changes
+        shell: python
+        run: |
+          from pathlib import Path as P
+          import shutil, os
+          b=P("b")
+          cpp=b/"app/src/main/cpp"
+          d=P("d/app/src/main/cpp")
+          out=cpp/"custom"
+          out.mkdir()
+          def edit(path,a,z):
+              s=path.read_text(encoding="utf8")
+              assert s.count(a)==1,(path,a)
+              path.write_text(s.replace(a,z),encoding="utf8")
+          for name in ["main.h","byedpi-jni.c","CMakeLists.txt"]:
+              shutil.copy(d/name,out/name)
+          shutil.copytree("core",out/"byedpi",ignore=shutil.ignore_patterns(".git"))
+          edit(out/"CMakeLists.txt"," hev-jni.c","")
+          with (cpp/"CMakeLists.txt").open("a") as f: f.write("\nadd_subdirectory(custom)\n")
+          p=out/"byedpi/proxy.c"
+          edit(p,"int server_fd;", """int server_fd;
+          #include <stdatomic.h>
+          #include <jni.h>
+          static atomic_int custom_port;
+          JNIEXPORT jint JNICALL Java_io_github_romanvht_byedpi_core_ByeDpiProxy_port(JNIEnv *env, jobject obj) {
+              return atomic_load(&custom_port);
+          }""")
+          edit(p,"if (bind(srvfd, &srv->sa, SA_SIZE(srv)) < 0)", """union sockaddr_u local = *srv;
+              local.in.sin_port = 0;
+              if (bind(srvfd, &local.sa, SA_SIZE(srv)) < 0)""")
+          edit(p,"return srvfd;", """socklen_t n = sizeof(local);
+              if (getsockname(srvfd, &local.sa, &n) < 0) { close(srvfd); return -1; }
+              atomic_store(&custom_port, ntohs(local.in.sin_port));
+              return srvfd;""")
+          for line in ["signal(SIGINT, on_cancel);","signal(SIGTERM, on_cancel);","signal(SIGHUP, on_hup);"]:
+              edit(p,line,"/* Android manages process signals. */")
+          edit(out/"byedpi-jni.c","result = main(argc, argv);","result = main(argc, argv);")
+          a=b/"app/src/main"
+          kt=a/"java/io/github/romanvht/byedpi/core/ByeDpiProxy.kt"
+          kt.parent.mkdir(parents=True,exist_ok=True)
+          kt.write_text("""package io.github.romanvht.byedpi.core
+
+          import java.net.*
+          import java.io.IOException
+          import android.util.Log
+          import java.util.concurrent.atomic.AtomicBoolean
+
+          object ByeDpiProxy : ProxySelector() {
+              private external fun jniStartProxy(args: Array<String>): Int
+              private external fun port(): Int
+              private val once = AtomicBoolean()
+              @Volatile private var loaded = false
+              @Volatile private var ended = false
+              private val direct = listOf(Proxy.NO_PROXY)
+              private val domains = listOf("youtube.com", "youtubei.googleapis.com", "googlevideo.com",
+                  "ytimg.com", "ggpht.com", "youtu.be", "youtube.googleapis.com")
+
+              override fun select(uri: URI): List<Proxy> {
+                  val h = uri.host?.lowercase() ?: return direct
+                  if (domains.none { h == it || h.endsWith(".$it") }) return direct
+                  if (once.compareAndSet(false, true)) {
+                      kotlin.concurrent.thread(name = "BitChord-ByeDPI", isDaemon = true) {
+                          try {
+                              System.loadLibrary("byedpi")
+                              loaded = true
+                              val rc = jniStartProxy(arrayOf("ciadpi", "-i", "127.0.0.1", "--disorder", "1",
+                                  "--auto=torst", "--tlsrec", "1+s"))
+                              Log.w("BitChordDPI", "Native worker exited: $rc")
+                          } catch (e: LinkageError) {
+                              Log.e("BitChordDPI", "Native library unavailable", e)
+                          } finally { ended = true }
+                      }
+                  }
+                  repeat(150) {
+                      if (ended) return direct
+                      if (loaded) {
+                          val p = port()
+                          if (p > 0) return listOf(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", p)))
+                      }
+                      if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return direct
+                      try { Thread.sleep(10) } catch (_: InterruptedException) {
+                          Thread.currentThread().interrupt()
+                          return direct
+                      }
+                  }
+                  Log.w("BitChordDPI", "Startup timeout, using direct connection")
+                  return direct
+              }
+              override fun connectFailed(uri: URI, sa: SocketAddress, ioe: IOException) {
+                  Log.w("BitChordDPI", "Proxy connection failed")
+              }
+          }
+          """)
+          http=b/"shared/src/jvmSharedMain/kotlin/com/music/bitchord/data/Http.kt"
+          edit(http,"object Http {","""object CustomRoute {
+              @Volatile var selector: java.net.ProxySelector? = null
+          }
+
+          object Http {""")
+          edit(http,"OkHttpClient.Builder()","""OkHttpClient.Builder()
+                  .apply { CustomRoute.selector?.let { proxySelector(it) } }""")
+          if os.environ.get("MODE")!="direct":
+              edit(a/"java/com/music/bitchord/BitChordApplication.kt","class BitChordApplication : Application(), SingletonImageLoader.Factory, Configuration.Provider {","""class BitChordApplication : Application(), SingletonImageLoader.Factory, Configuration.Provider {
+              init {
+                  com.music.bitchord.data.CustomRoute.selector = io.github.romanvht.byedpi.core.ByeDpiProxy
+              }""")
+          g=b/"app/build.gradle.kts"
+          edit(g,'applicationId = "com.dev.bitchord"','applicationId = "com.custom.bitchord"')
+          for f in [g,b/"app/src/dev/AndroidManifest.xml"]:
+              edit(f,"BitChord Dev","BitChord Custom")
+          assets=a/"assets/custom"
+          assets.mkdir(parents=True,exist_ok=True)
+          for path in ["b","d","core"]:
+              shutil.copy(P(path)/"LICENSE",assets/(path+".txt"))
+          (assets/"NOTICE.txt").write_text("""BitChord Custom, unofficial GPLv3 modification, 2026-12-12.
+          Changed Android startup, name, package, HTTP routing, CMake and native listener.
+          b: https://github.com/kushagrasinghx/BitChord 06b658585891248bb7dafa117000b22540a96673
+          d: https://github.com/romanvht/ByeByeDPI 0815998d9ed00b9a4e44fde3642a7110b166d8fe
+          core: https://github.com/hufrea/byedpi ba532298de7b28cfe854aea83d061369d13ca290
+          Mode: """+os.environ.get("MODE","dpi"))
+      - name: Archive modified source
+        run: tar --exclude=.git -czf source.tar.gz b
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BitChord-source-${{ inputs.mode }}
+          path: source.tar.gz
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - name: Build debug APK
+        working-directory: b
+        run: |
+          sdkmanager "platforms;android-37" "cmake;3.22.1"
+          chmod +x gradlew
+          ./gradlew :app:assembleDevDebug --no-daemon --stacktrace --max-workers=2
+      - name: Verify native libraries and signature
+        run: |
+          set -eu
+          apk=$(find b/app/build/outputs/apk/dev/debug -iname '*universal*.apk' -print -quit)
+          test -s "$apk"
+          cp "$apk" BitChord-${MODE}.apk
+          unzip -Z1 "$apk" > entries
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            grep -Fx "lib/$abi/libbyedpi.so" entries
+          done
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$signer" verify --verbose "$apk"
+          sha256sum BitChord-*.apk > SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BitChord-test-${{ inputs.mode }}
+          path: |
+            BitChord-*.apk
+            SHA256.txt
+          if-no-files-found: error
