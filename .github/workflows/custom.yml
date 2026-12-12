@@ -168,7 +168,18 @@ jobs:
       - name: Build debug APK
         working-directory: b
         run: |
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37" "cmake;3.22.1"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "cmake;3.22.1" "platforms;android-36"
+          if [ ! -s "$ANDROID_HOME/platforms/android-37/android.jar" ]; then
+            curl -fsSL --retry 3 https://dl.google.com/android/repository/platform-37.0_r02.zip -o "$RUNNER_TEMP/sdk37.zip"
+            echo "840b23e827f96e64aea4c89a1194aac3dc5f6bad37edb231c5c795d890330e8d  $RUNNER_TEMP/sdk37.zip" | sha256sum -c -
+            unzip -q "$RUNNER_TEMP/sdk37.zip" -d "$RUNNER_TEMP/sdk37"
+            platform="$RUNNER_TEMP/sdk37/android-37.0"
+            # Legacy SDK layout for the project's Android Gradle plugin 8.10.1
+            sed -i 's/^AndroidVersion.ApiLevel=37[.]0$/AndroidVersion.ApiLevel=37/' "$platform/source.properties"
+            mkdir -p "$ANDROID_HOME/platforms/android-37"
+            cp -a "$platform/." "$ANDROID_HOME/platforms/android-37/"
+          fi
+          test -s "$ANDROID_HOME/platforms/android-37/android.jar"
           chmod +x gradlew
           ./gradlew :app:assembleDevDebug --no-daemon --stacktrace --max-workers=2
       - name: Verify native libraries and signature
