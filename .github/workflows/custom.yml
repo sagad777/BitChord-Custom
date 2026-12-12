@@ -85,6 +85,22 @@ jobs:
           object ByeDpiProxy : ProxySelector() {
               private external fun jniStartProxy(args: Array<String>): Int
               private external fun port(): Int
+              val profiles = listOf(
+                  "Прямое соединение" to emptyList<String>(),
+                  "Исходный профиль №3" to listOf("--disorder","1","--auto=torst","--tlsrec","1+s"),
+                  "TLS Record" to listOf("--tlsrec","1+s"),
+                  "Split" to listOf("--split","1+s"),
+                  "Disorder" to listOf("--disorder","1"),
+                  "Split + Disorder" to listOf("--split","1+s","--disorder","3+s")
+              )
+              @Volatile var active = 1
+              @Volatile var state = "Ожидание запроса"
+              private val history = java.util.ArrayDeque<String>()
+              @Synchronized fun note(msg: String) {
+                  if (history.size >= 24) history.removeFirst()
+                  history.addLast(msg)
+              }
+              @Synchronized fun report() = history.toList().asReversed().joinToString(10.toChar().toString())
               private val once = AtomicBoolean()
               @Volatile private var loaded = false
               @Volatile private var ended = false
@@ -95,15 +111,17 @@ jobs:
               override fun select(uri: URI): List<Proxy> {
                   val h = uri.host?.lowercase() ?: return direct
                   if (domains.none { h == it || h.endsWith(".$it") }) return direct
+                  if (active == 0) { state = "Напрямую"; return direct }
                   if (once.compareAndSet(false, true)) {
                       kotlin.concurrent.thread(name = "BitChord-ByeDPI", isDaemon = true) {
                           try {
                               System.loadLibrary("byedpi")
                               loaded = true
-                              val rc = jniStartProxy(arrayOf("ciadpi", "-i", "127.0.0.1", "--disorder", "1",
-                                  "--auto=torst", "--tlsrec", "1+s"))
+                              val rc = jniStartProxy((listOf("ciadpi","-i","127.0.0.1") + profiles[active].second).toTypedArray())
+                              state = "ByeDPI завершён, код $rc"
                               Log.w("BitChordDPI", "Native worker exited: $rc")
                           } catch (e: LinkageError) {
+                              state = "Ошибка JNI: ${e.javaClass.simpleName}"
                               Log.e("BitChordDPI", "Native library unavailable", e)
                           } finally { ended = true }
                       }
@@ -112,6 +130,7 @@ jobs:
                       if (ended) return direct
                       if (loaded) {
                           val p = port()
+                          if (p > 0) state = "SOCKS выбран, профиль $active"
                           if (p > 0) return listOf(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", p)))
                       }
                       if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return direct
@@ -120,6 +139,7 @@ jobs:
                           return direct
                       }
                   }
+                  state = "Тайм-аут запуска, напрямую"
                   Log.w("BitChordDPI", "Startup timeout, using direct connection")
                   return direct
               }
@@ -130,21 +150,109 @@ jobs:
           """)
           http=b/"shared/src/jvmSharedMain/kotlin/com/music/bitchord/data/Http.kt"
           edit(http,"object Http {","""object CustomRoute {
+              @Volatile var record: ((String) -> Unit)? = null
               @Volatile var selector: java.net.ProxySelector? = null
           }
 
           object Http {""")
           edit(http,"OkHttpClient.Builder()","""OkHttpClient.Builder()
-                  .apply { CustomRoute.selector?.let { proxySelector(it) } }""")
+                  .apply { CustomRoute.selector?.let { proxySelector(it) } }
+                  .addInterceptor { chain ->
+                      val h = chain.request().url.host
+                      val group = when {
+                          h.endsWith(".googlevideo.com") -> "Поток"
+                          h.endsWith(".youtube.com") || h == "youtubei.googleapis.com" -> "YouTube"
+                          h.endsWith(".ytimg.com") || h.endsWith(".ggpht.com") -> "Обложка"
+                          else -> null
+                      }
+                      val start = System.nanoTime()
+                      if (group != null) CustomRoute.record?.invoke("$group …")
+                      try {
+                          val response = chain.proceed(chain.request())
+                          if (group != null) CustomRoute.record?.invoke("$group HTTP ${response.code} · ${(System.nanoTime()-start)/1000000} мс")
+                          response
+                      } catch (e: java.io.IOException) {
+                          if (group != null) CustomRoute.record?.invoke("$group ${e.javaClass.simpleName} · ${(System.nanoTime()-start)/1000000} мс")
+                          throw e
+                      }
+                  }""")
           if os.environ.get("MODE")!="direct":
               edit(a/"java/com/music/bitchord/BitChordApplication.kt","class BitChordApplication : Application(), SingletonImageLoader.Factory, Configuration.Provider {","""class BitChordApplication : Application(), SingletonImageLoader.Factory, Configuration.Provider {
               init {
                   com.music.bitchord.data.CustomRoute.selector = io.github.romanvht.byedpi.core.ByeDpiProxy
               }""")
+              edit(a/"java/com/music/bitchord/BitChordApplication.kt","super.onCreate()","""io.github.romanvht.byedpi.core.ByeDpiProxy.active = getSharedPreferences("dpi",0).getInt("profile",1).coerceIn(0,5)
+                  com.music.bitchord.data.CustomRoute.record = { io.github.romanvht.byedpi.core.ByeDpiProxy.note(it) }
+                  super.onCreate()""")
+              edit(a/"AndroidManifest.xml","</application>","""    <activity android:name="io.github.romanvht.byedpi.core.LabActivity"
+                      android:exported="true" android:label="BitChord DPI"
+                      android:taskAffinity="com.custom.bitchord.lab.settings"
+                      android:theme="@android:style/Theme.Material.Light.NoActionBar">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>""")
+              with kt.open("a",encoding="utf8") as f:
+                  f.write("""
+          class LabActivity : android.app.Activity() {
+              private lateinit var logView: android.widget.TextView
+              override fun onCreate(savedInstanceState: android.os.Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val box = android.widget.LinearLayout(this)
+                  box.orientation = android.widget.LinearLayout.VERTICAL
+                  val pad = (22 * resources.displayMetrics.density).toInt()
+                  box.setPadding(pad,pad*3,pad,pad*3)
+                  val scroll = android.widget.ScrollView(this)
+                  scroll.addView(box)
+                  setContentView(scroll)
+                  val prefs = getSharedPreferences("dpi",0)
+                  val dpi = ByeDpiProxy
+                  fun label(s:String) = android.widget.TextView(this).also {
+                      it.text = s
+                      it.textSize = 17f
+                      box.addView(it)
+                  }
+                  label("BitChord DPI   •   Тест Wi-Fi").textSize = 23f
+                  label("Сейчас: " + dpi.profiles[dpi.active].first)
+                  val group = android.widget.RadioGroup(this)
+                  box.addView(group)
+                  dpi.profiles.forEachIndexed { i, item ->
+                      val r = android.widget.RadioButton(this)
+                      r.id = 100+i
+                      r.text = item.first
+                      group.addView(r)
+                  }
+                  group.check(100+prefs.getInt("profile",1).coerceIn(0,5))
+                  val save = android.widget.Button(this)
+                  save.text = "Сохранить профиль"
+                  box.addView(save)
+                  val hint = label("После смены профиля остановите BitChord Lab в настройках Android и откройте снова.")
+                  save.setOnClickListener {
+                      val n = group.checkedRadioButtonId-100
+                      if (n in dpi.profiles.indices && prefs.edit().putInt("profile",n).commit()) {
+                          hint.text = "Сохранено: " + dpi.profiles[n].first + ". Настройки Android → Приложения → BitChord Lab → Остановить. Затем запустите плеер."
+                      }
+                  }
+                  label("Последние запросы • до получения заголовков")
+                  logView = label("")
+                  logView.setTextIsSelectable(true)
+                  val refresh = android.widget.Button(this)
+                  refresh.text = "Обновить журнал"
+                  refresh.setOnClickListener { refreshLog() }
+                  box.addView(refresh)
+              }
+              private fun refreshLog() {
+                  logView.text = ByeDpiProxy.state + 10.toChar() + ByeDpiProxy.report()
+              }
+              override fun onResume() { super.onResume(); refreshLog() }
+          }
+          """)
           g=b/"app/build.gradle.kts"
-          edit(g,'applicationId = "com.dev.bitchord"','applicationId = "com.custom.bitchord"')
+          edit(g,'applicationId = "com.dev.bitchord"','applicationId = "com.custom.bitchord.lab"')
           for f in [g,b/"app/src/dev/AndroidManifest.xml"]:
-              edit(f,"BitChord Dev","BitChord Custom")
+              edit(f,"BitChord Dev","BitChord Lab")
           assets=a/"assets/custom"
           assets.mkdir(parents=True,exist_ok=True)
           for path in ["b","d","core"]:
@@ -197,7 +305,7 @@ jobs:
           sha256sum BitChord-*.apk > SHA256.txt
       - uses: actions/upload-artifact@v4
         with:
-          name: BitChord-test-${{ inputs.mode }}
+          name: BitChord-Lab-${{ inputs.mode }}
           path: |
             BitChord-*.apk
             SHA256.txt
