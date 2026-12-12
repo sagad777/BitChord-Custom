@@ -161,15 +161,14 @@ jobs:
         with:
           name: BitChord-source-${{ inputs.mode }}
           path: source.tar.gz
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-      - uses: android-actions/setup-android@v3
       - name: Build debug APK
         working-directory: b
         run: |
-          sdkmanager "platforms;android-37" "cmake;3.22.1"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37" "cmake;3.22.1"
           chmod +x gradlew
           ./gradlew :app:assembleDevDebug --no-daemon --stacktrace --max-workers=2
       - name: Verify native libraries and signature
