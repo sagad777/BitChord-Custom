@@ -1,0 +1,1438 @@
+name: BitChord VK Search
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Network mode
+        type: choice
+        options: [dpi]
+        default: dpi
+        required: true
+permissions:
+  contents: read
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      MODE: ${{ inputs.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: kushagrasinghx/BitChord
+          ref: 06b658585891248bb7dafa117000b22540a96673
+          path: b
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: romanvht/ByeByeDPI
+          ref: 0815998d9ed00b9a4e44fde3642a7110b166d8fe
+          path: d
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: hufrea/byedpi
+          ref: ba532298de7b28cfe854aea83d061369d13ca290
+          path: core
+          persist-credentials: false
+      - name: Apply source changes
+        shell: python
+        run: |
+          from pathlib import Path as P
+          import shutil, os
+          b=P("b")
+          cpp=b/"app/src/main/cpp"
+          d=P("d/app/src/main/cpp")
+          out=cpp/"custom"
+          out.mkdir()
+          def edit(path,a,z):
+              s=path.read_text(encoding="utf8")
+              assert s.count(a)==1,(path,a)
+              path.write_text(s.replace(a,z),encoding="utf8")
+          for name in ["main.h","byedpi-jni.c","CMakeLists.txt"]:
+              shutil.copy(d/name,out/name)
+          shutil.copytree("core",out/"byedpi",ignore=shutil.ignore_patterns(".git"))
+          edit(out/"CMakeLists.txt"," hev-jni.c","")
+          with (cpp/"CMakeLists.txt").open("a") as f: f.write("\nadd_subdirectory(custom)\n")
+          p=out/"byedpi/proxy.c"
+          edit(p,"int server_fd;", """int server_fd;
+          #include <stdatomic.h>
+          #include <jni.h>
+          static atomic_int custom_port;
+          JNIEXPORT jint JNICALL Java_io_github_romanvht_byedpi_core_ByeDpiProxy_port(JNIEnv *env, jobject obj) {
+              return atomic_load(&custom_port);
+          }""")
+          edit(p,"if (bind(srvfd, &srv->sa, SA_SIZE(srv)) < 0)", """union sockaddr_u local = *srv;
+              local.in.sin_port = 0;
+              if (bind(srvfd, &local.sa, SA_SIZE(srv)) < 0)""")
+          edit(p,"return srvfd;", """socklen_t n = sizeof(local);
+              if (getsockname(srvfd, &local.sa, &n) < 0) { close(srvfd); return -1; }
+              atomic_store(&custom_port, ntohs(local.in.sin_port));
+              return srvfd;""")
+          for line in ["signal(SIGINT, on_cancel);","signal(SIGTERM, on_cancel);","signal(SIGHUP, on_hup);"]:
+              edit(p,line,"/* Android manages process signals. */")
+          edit(out/"byedpi-jni.c","result = main(argc, argv);","result = main(argc, argv);")
+          ext=out/"byedpi/extend.c"
+          edit(p,"static atomic_int custom_port;", """static atomic_int custom_port;
+          static atomic_int custom_switches;
+          void custom_switched(void) { atomic_fetch_add(&custom_switches, 1); }
+          JNIEXPORT jint JNICALL Java_io_github_romanvht_byedpi_core_ByeDpiProxy_switches(JNIEnv *env, jobject obj) {
+              return atomic_load(&custom_switches);
+          }""")
+          edit(p,"pair->flag = FLAG_CONN;", """pair->flag = FLAG_CONN;
+              if (params.timeout == 8000 && next == &on_connect)
+                  set_timer(pool, pair, 8000);""")
+          edit(p,"int on_connect(struct poolhd *pool, struct eval *val, int et)\n{", """int on_connect(struct poolhd *pool, struct eval *val, int et)
+          {
+              if (params.timeout == 8000) {
+                  if (et == POLLTIMEOUT) return on_connerr(pool, val);
+                  remove_timer(pool, val);
+              }""")
+          edit(p,"if (etype == POLLTIMEOUT && !pair->buff && val->round_count)", """if (etype == POLLTIMEOUT && params.timeout == 8000 &&
+                  val->flag == FLAG_CONN && !pair->buff && !val->recv_count && pair->sq_buff)
+                  return on_timeout(pool, val);
+              if (etype == POLLTIMEOUT && !pair->buff && val->round_count)""")
+          edit(ext,"remote->pair->round_sent += sn;", """remote->pair->round_sent += sn;
+              if (params.timeout == 8000 && remote->flag == FLAG_CONN && !remote->recv_count
+                  && remote->pair->sq_buff && !*wait && sn + off == (size_t)*n)
+                  set_timer(pool, remote, 8000);""")
+          edit(ext,"val->recv_count += n;", """if (params.timeout == 8000 && val->flag == FLAG_CONN && !val->recv_count)
+                  remove_timer(pool, val);
+              val->recv_count += n;""")
+          edit(ext,"if (params.timeout "+chr(10)+"            && set_timeout", "if (params.timeout && params.timeout != 8000"+chr(10)+"            && set_timeout")
+          edit(ext,"return reconnect(pool, val);", """int rc = reconnect(pool, val);
+                  if (!rc && params.timeout == 8000) {
+                      extern void custom_switched(void);
+                      custom_switched();
+                  }
+                  return rc;""")
+          a=b/"app/src/main"
+          kt=a/"java/io/github/romanvht/byedpi/core/ByeDpiProxy.kt"
+          kt.parent.mkdir(parents=True,exist_ok=True)
+          kt.write_text("""package io.github.romanvht.byedpi.core
+
+          import java.net.*
+          import java.io.IOException
+          import android.util.Log
+          import java.util.concurrent.atomic.AtomicBoolean
+
+          object ByeDpiProxy : ProxySelector() {
+              private external fun jniStartProxy(args: Array<String>): Int
+              private external fun port(): Int
+              private val p11 = listOf("-d1","-s1+s","-d3+s","-s6+s","-d9+s","-s12+s","-d15+s","-s20+s","-d25+s","-s30+s","-d35+s","-a1")
+              private val p12 = listOf("-d1","-s1+s","-d1+s","-s3+s","-d6+s","-s12+s","-d14+s","-s20+s","-d24+s","-s30+s","-a1")
+              private val p2 = listOf("-d1","-d3+s","-s6+s","-d9+s","-s12+s","-d15+s","-s20+s","-d25+s","-s30+s","-d35+s","-r1+s","-S","-a1","-As","-d1","-d3+s","-s6+s","-d9+s","-s12+s","-d15+s","-s20+s","-d25+s","-s30+s","-d35+s","-S","-a1")
+              val profiles = listOf(
+                  "Прямое соединение" to emptyList<String>(),
+                  "Авто · №11 → №12 · 8 сек" to (listOf("-T8") + p11 + listOf("-At,c,s,r") + p12),
+                  "№11 · 14/19" to p11,
+                  "№12 · 13/19" to p12,
+                  "№2 · 13/19" to p2,
+                  "Авто · №12 → №11 · 8 сек" to (listOf("-T8") + p12 + listOf("-At,c,s,r") + p11)
+              )
+              private external fun switches(): Int
+              fun countText() = if (loaded && !ended) "Смен стратегии: " + switches() else ""
+              @Volatile var active = 1
+              @Volatile var state = "Ожидание запроса"
+              private val history = java.util.ArrayDeque<String>()
+              @Synchronized fun note(msg: String) {
+                  if (history.size >= 60) history.removeFirst()
+                  history.addLast(msg)
+              }
+              @Synchronized fun report() = history.toList().asReversed().joinToString(10.toChar().toString())
+              private val once = AtomicBoolean()
+              @Volatile private var loaded = false
+              @Volatile private var ended = false
+              private val direct = listOf(Proxy.NO_PROXY)
+              private val domains = listOf("youtube.com", "youtubei.googleapis.com", "googlevideo.com",
+                  "ytimg.com", "ggpht.com", "youtu.be", "youtube.googleapis.com", "googleusercontent.com",
+                  "translate.googleapis.com", "inputtools.google.com")
+
+              override fun select(uri: URI): List<Proxy> {
+                  val h = uri.host?.lowercase() ?: return direct
+                  if (domains.none { h == it || h.endsWith(".$it") }) return direct
+                  if (active == 0) { state = "Напрямую"; return direct }
+                  if (once.compareAndSet(false, true)) {
+                      kotlin.concurrent.thread(name = "BitChord-ByeDPI", isDaemon = true) {
+                          try {
+                              System.loadLibrary("byedpi")
+                              loaded = true
+                              val rc = jniStartProxy((listOf("ciadpi","-i","127.0.0.1") + profiles[active].second).toTypedArray())
+                              state = "ByeDPI завершён, код $rc"
+                              Log.w("BitChordDPI", "Native worker exited: $rc")
+                          } catch (e: LinkageError) {
+                              state = "Ошибка JNI: ${e.javaClass.simpleName}"
+                              Log.e("BitChordDPI", "Native library unavailable", e)
+                          } finally { ended = true }
+                      }
+                  }
+                  repeat(150) {
+                      if (ended) return direct
+                      if (loaded) {
+                          val p = port()
+                          if (p > 0) state = "SOCKS выбран, профиль $active"
+                          if (p > 0) return listOf(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", p)))
+                      }
+                      if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) return direct
+                      try { Thread.sleep(10) } catch (_: InterruptedException) {
+                          Thread.currentThread().interrupt()
+                          return direct
+                      }
+                  }
+                  state = "Тайм-аут запуска, напрямую"
+                  Log.w("BitChordDPI", "Startup timeout, using direct connection")
+                  return direct
+              }
+              override fun connectFailed(uri: URI, sa: SocketAddress, ioe: IOException) {
+                  Log.w("BitChordDPI", "Proxy connection failed")
+              }
+          }
+          """)
+          http=b/"shared/src/jvmSharedMain/kotlin/com/music/bitchord/data/Http.kt"
+          edit(http,"object Http {","""object CustomRoute {
+              fun configure(builder: OkHttpClient.Builder) {
+                  builder
+                  .apply { CustomRoute.selector?.let { proxySelector(it) } }
+                  .addInterceptor { chain ->
+                      val h = chain.request().url.host
+                      val group = when {
+                          h.endsWith(".googlevideo.com") -> "Поток"
+                          h.endsWith(".youtube.com") || h == "youtubei.googleapis.com" -> "YouTube"
+                          h.endsWith(".ytimg.com") || h.endsWith(".ggpht.com") || h.endsWith(".googleusercontent.com") -> "Обложка"
+                          h == "translate.googleapis.com" -> "Перевод"
+                          h == "inputtools.google.com" -> "Транслитерация"
+                          else -> null
+                      }
+                      val start = System.nanoTime()
+                      if (group != null) CustomRoute.record?.invoke("$group …")
+                      try {
+                          val response = chain.proceed(chain.request())
+                          if (group != null) CustomRoute.record?.invoke("$group HTTP ${response.code} · ${(System.nanoTime()-start)/1000000} мс")
+                          response
+                      } catch (e: java.io.IOException) {
+                          if (group != null) CustomRoute.record?.invoke("$group ${e.javaClass.simpleName} · ${(System.nanoTime()-start)/1000000} мс")
+                          throw e
+                      }
+                  }
+              }
+              @Volatile var record: ((String) -> Unit)? = null
+              @Volatile var selector: java.net.ProxySelector? = null
+          }
+
+          object Http {""")
+          edit(http,"OkHttpClient.Builder()","""OkHttpClient.Builder()
+                  .apply { CustomRoute.configure(this) }""")
+          edit(a/"java/com/music/bitchord/BitChordApplication.kt","OkHttpClient.Builder()","""OkHttpClient.Builder()
+                      .apply { com.music.bitchord.data.CustomRoute.configure(this) }""")
+          if os.environ.get("MODE")!="direct":
+              edit(a/"java/com/music/bitchord/BitChordApplication.kt","class BitChordApplication : Application(), SingletonImageLoader.Factory, Configuration.Provider {","""class BitChordApplication : Application(), SingletonImageLoader.Factory, Configuration.Provider {
+              init {
+                  com.music.bitchord.data.CustomRoute.selector = io.github.romanvht.byedpi.core.ByeDpiProxy
+              }""")
+              edit(a/"java/com/music/bitchord/BitChordApplication.kt","super.onCreate()","""io.github.romanvht.byedpi.core.ByeDpiProxy.active = getSharedPreferences("dpi",0).getInt("profile",1).coerceIn(0,5)
+                  com.music.bitchord.data.CustomRoute.record = { io.github.romanvht.byedpi.core.ByeDpiProxy.note(it) }
+                  super.onCreate()""")
+              edit(a/"AndroidManifest.xml","<application", """<queries><package android:name="re.sova.five"/></queries>
+              <application""")
+              edit(a/"AndroidManifest.xml","</application>","""    <activity android:name="io.github.romanvht.byedpi.core.LabActivity" android:exported="false" android:theme="@android:style/Theme.Material.Light.NoActionBar"/>
+                  <activity android:name="com.music.bitchord.dual.VkWeb" android:exported="false" android:theme="@android:style/Theme.Material.NoActionBar" android:windowSoftInputMode="adjustResize"/>
+                  <activity android:name="com.music.bitchord.dual.Main" android:exported="false" android:theme="@android:style/Theme.Material.NoActionBar" android:windowSoftInputMode="adjustResize"/>
+                  <service android:name="com.music.bitchord.dual.Main$Access" android:exported="false" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE" android:label="BitChord VK Search">
+                     <intent-filter><action android:name="android.service.notification.NotificationListenerService"/></intent-filter>
+                     <meta-data android:name="android.service.notification.default_filter_types" android:value=""/>
+                     <meta-data android:name="android.service.notification.disabled_filter_types" android:value="ongoing|silent|alerting|conversations"/>
+                  </service>
+              </application>""")
+              with kt.open("a",encoding="utf8") as f:
+                  f.write("""
+          class LabActivity : android.app.Activity() {
+              private lateinit var logView: android.widget.TextView
+              override fun onCreate(savedInstanceState: android.os.Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val box = android.widget.LinearLayout(this)
+                  box.orientation = android.widget.LinearLayout.VERTICAL
+                  val pad = (22 * resources.displayMetrics.density).toInt()
+                  box.setPadding(pad,pad*3,pad,pad*3)
+                  val scroll = android.widget.ScrollView(this)
+                  scroll.addView(box)
+                  setContentView(scroll)
+                  val prefs = getSharedPreferences("dpi",0)
+                  val dpi = ByeDpiProxy
+                  fun label(s:String) = android.widget.TextView(this).also {
+                      it.text = s
+                      it.textSize = 17f
+                      box.addView(it)
+                  }
+                  label("Plus DPI   •   Тест Wi-Fi").textSize = 23f
+                  label("Сейчас: " + dpi.profiles[dpi.active].first)
+                  val group = android.widget.RadioGroup(this)
+                  box.addView(group)
+                  dpi.profiles.forEachIndexed { i, item ->
+                      val r = android.widget.RadioButton(this)
+                      r.id = 100+i
+                      r.text = item.first
+                      group.addView(r)
+                  }
+                  group.check(100+prefs.getInt("profile",1).coerceIn(0,5))
+                  val save = android.widget.Button(this)
+                  save.text = "Сохранить профиль"
+                  box.addView(save)
+                  val hint = label("После смены профиля остановите BitChord VK Search в настройках Android и откройте снова.")
+                  save.setOnClickListener {
+                      val n = group.checkedRadioButtonId-100
+                      if (n in dpi.profiles.indices && prefs.edit().putInt("profile",n).commit()) {
+                          hint.text = "Сохранено: " + dpi.profiles[n].first + ". Настройки Android → Приложения → BitChord VK Search → Остановить. Затем запустите плеер."
+                      }
+                  }
+                  label("Последние запросы • до получения заголовков")
+                  logView = label("")
+                  logView.setTextIsSelectable(true)
+                  val refresh = android.widget.Button(this)
+                  refresh.text = "Обновить журнал"
+                  refresh.setOnClickListener { refreshLog() }
+                  box.addView(refresh)
+              }
+              private fun refreshLog() {
+                  logView.text = ByeDpiProxy.state + " " + ByeDpiProxy.countText() + 10.toChar() + ByeDpiProxy.report()
+              }
+              override fun onResume() { super.onResume(); refreshLog() }
+          }
+          """)
+          g=b/"app/build.gradle.kts"
+          edit(g,'applicationId = "com.dev.bitchord"','applicationId = "com.custom.bitchord.vkresults"')
+          for f in [g,b/"app/src/dev/AndroidManifest.xml"]:
+              edit(f,"BitChord Dev","BitChord VK Search")
+          assets=a/"assets/custom"
+          assets.mkdir(parents=True,exist_ok=True)
+          for path in ["b","d","core"]:
+              shutil.copy(P(path)/"LICENSE",assets/(path+".txt"))
+          (assets/"NOTICE.txt").write_text("""BitChord Custom, unofficial GPLv3 modification, 2026-12-12.
+          Changed Android startup, name, package, HTTP routing, CMake and native listener.
+          b: https://github.com/kushagrasinghx/BitChord 06b658585891248bb7dafa117000b22540a96673
+          d: https://github.com/romanvht/ByeByeDPI 0815998d9ed00b9a4e44fde3642a7110b166d8fe
+          core: https://github.com/hufrea/byedpi ba532298de7b28cfe854aea83d061369d13ca290
+          Mode: """+os.environ.get("MODE","dpi"))
+
+          root=a/"java/com/music/bitchord"
+          dual=root/"dual"
+          dual.mkdir()
+          (dual/"Inline.java").write_text(r''' package com.music.bitchord.dual;
+
+          import android.content.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.webkit.*;
+          import android.widget.Toast;
+          import org.json.*;
+          import java.util.*;
+
+          public final class Inline {
+           static final String SCRIPT="(q=>{\n const ok=/^https:\\/\\/(?:(?:m|www)\\.)?vk\\.(ru|com)\\/(music|audio|search)(?:[/?#]|$)/;\n if(!ok.test(location.href))return {state:'outside'};\n const norm=s=>s.toLowerCase().replace(/ё/g,'е').replace(/[^\\p{L}\\p{N}]+/gu,' ').trim();\n const words=norm(q).split(' ').filter(Boolean);\n const visible=e=>e&&e.getClientRects().length&&getComputedStyle(e).visibility!=='hidden';\n const field=[...document.querySelectorAll('input[type=\"search\"],input[type=\"text\"],input:not([type])')].find(e=>visible(e)&&/поиск|найти|search/i.test([e.placeholder,e.getAttribute('aria-label'),e.name,e.id].join(' '))&&!e.closest('form[action*=\"login\"]'));\n const rows=new Map();\n const selectors='[data-full-id],.audio_row,.audio_item,.AudioRow,.AudioItem,[class*=\"AudioRow__root\"],[class*=\"AudioItem__root\"],[class*=\"MusicTrack__root\"],[data-testid=\"audio-row\"],[data-testid=\"music-track\"]';\n const all=document.querySelectorAll(selectors+',a[href*=\"/audio\"]');\n const txt=e=>e?(e.innerText||e.textContent||'').trim().replace(/\\s+/g,' ').slice(0,150):'';\n for(const el of all){\n  const row=el.closest(selectors)||el;\n  if(!visible(row))continue;\n  const a=el.matches('a')?el:row.querySelector('a[href*=\"/audio\"]');\n  const match=a&&a.href.match(/^https:\\/\\/(?:(?:m|www)\\.)?vk\\.(?:ru|com)\\/audio(-?\\d{1,19}_\\d{1,19})(_[a-zA-Z0-9-]{1,128})?\\/?(?:[?#].*)?$/);\n  let id=match?match[1]:row.getAttribute('data-full-id');\n  if(!/^-?\\d{1,19}_\\d{1,19}$/.test(id||''))id='';\n  let title=txt(row.querySelector('.audio_row__title_inner,.audio_row__title,.audio_item__title,[class*=\"__title\"],[data-testid=\"audio-title\"]'));\n  const artist=txt(row.querySelector('.audio_row__performers,.audio_item__artist,[class*=\"__artist\"],[class*=\"__performer\"],[class*=\"__subtitle\"],[data-testid=\"audio-artist\"]'));\n  if(!title&&id)title=txt(row)||row.getAttribute('aria-label')||'';\n  if(!title||(!id&&!artist)||!words.length)continue;\n  const combined=norm(title+' '+artist);\n  if(!words.every(w=>combined.includes(w)))continue;\n  const pic=row.querySelector('img');\n  const art=row.querySelector('[style*=\"background-image\"]');\n  const image=pic&&(pic.currentSrc||pic.src)||art&&art.style.backgroundImage.replace(/^url\\([\"']?|[\"']?\\)$/g,'')||'';\n  const key=id||combined;\n  if(!rows.has(key)||match&&match[2])rows.set(key,{title:title.slice(0,150),artist,image:image.slice(0,1500),link:id?'https://vk.ru/audio'+id+(match&&match[2]||''):'',byId:!!id&&!match});\n  if(rows.size>=50)break;\n }\n if(!rows.size&&field&&norm(field.value)!==norm(q)&&!field.dataset.bcTried){\n   field.dataset.bcTried='1';\n   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(field,q);\n   field.dispatchEvent(new Event('input',{bubbles:true}));\n   field.dispatchEvent(new Event('change',{bubbles:true}));\n   field.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',code:'Enter',keyCode:13,bubbles:true}));\n }\n return {state:'music',field:!!field,total:all.length,rows:[...rows.values()]};\n})\n";
+           public static final class Hit {
+            public final String title,artist,image,link;
+            public final boolean byId;
+            Hit(JSONObject obj){
+             title=obj.optString("title");artist=obj.optString("artist");
+             String raw=obj.optString("image");
+             image=raw.matches("https://(?:[a-zA-Z0-9-]+\\.)*(?:userapi\\.com|vk\\.com|vk\\.ru|vkuser\\.net|vk-cdn\\.net)/[^\\s]*")?raw:"";
+             String url=VkWeb.song(obj.optString("link"));
+             link=url==null?"":url;byId=obj.optBoolean("byId");
+            }
+           }
+           public interface Listener {void emit(String status,List<Hit> hits);}
+           WebView web;
+           final Handler h=new Handler(Looper.getMainLooper());
+           final Listener cb;
+           final String q;
+           int scans,found;
+           boolean done;
+           public Inline(Context ctx,String query,Listener cb){
+            this.cb=cb;q=query.trim();
+            try{
+             web=new WebView(ctx);
+             WebSettings w=web.getSettings();
+             w.setAllowFileAccess(false);w.setAllowContentAccess(false);w.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+             w.setJavaScriptEnabled(true);w.setDomStorageEnabled(true);w.setMediaPlaybackRequiresUserGesture(true);
+             CookieManager.getInstance().setAcceptThirdPartyCookies(web,false);
+             web.setWebViewClient(new WebViewClient(){
+              @Override public boolean shouldOverrideUrlLoading(WebView v,WebResourceRequest r){
+               return r.isForMainFrame()&&!VkWeb.allowed(r.getUrl().toString());
+              }
+              @Override public void onReceivedError(WebView v,WebResourceRequest r,WebResourceError e){
+               if(r.isForMainFrame()&&e.getErrorCode()!=-1)fail("ВК не загрузился. Проверь соединение или открой сайт.");
+              }
+             });
+             android.util.DisplayMetrics d=ctx.getResources().getDisplayMetrics();
+             web.measure(android.view.View.MeasureSpec.makeMeasureSpec(d.widthPixels,1073741824),android.view.View.MeasureSpec.makeMeasureSpec(d.heightPixels,1073741824));
+             web.layout(0,0,d.widthPixels,d.heightPixels);
+             web.loadUrl(Uri.parse(VkWeb.HOME).buildUpon().appendQueryParameter("q",q).build().toString());
+             h.postDelayed(this::scan,900);
+             h.postDelayed(()->fail("ВК не ответил за 18 секунд. Открой сайт для проверки входа."),18000);
+            }catch(RuntimeException e){fail("Не удалось открыть веб-версию ВК.");}
+           }
+           void fail(String msg){
+            if(done)return;
+            done=true;h.removeCallbacksAndMessages(null);
+            if(found==0)cb.emit(msg,Collections.emptyList());
+           }
+           void scan(){
+            if(done)return;
+            String u=web.getUrl();
+            if(!VkWeb.allowed(u)||!u.matches("https://(?:(?:m|www)\\.)?vk\\.(?:ru|com)/(?:music|audio|search)(?:[/?#].*)?")){
+             if(++scans>=6){fail("Открой сайт ВК и проверь вход в аккаунт.");return;}
+             h.postDelayed(this::scan,850);return;
+            }
+            web.evaluateJavascript(SCRIPT+"("+JSONObject.quote(q)+")",raw->{
+             if(done)return;
+             scans++;
+             String status="Сайт не передал данные.";
+             try{
+              JSONObject o=new JSONObject(raw);JSONArray arr=o.optJSONArray("rows");
+              ArrayList<Hit> list=new ArrayList<>();
+              if(arr!=null)for(int i=0;i<arr.length()&&i<50;i++){
+               Hit item=new Hit(arr.getJSONObject(i));if(!item.title.isEmpty())list.add(item);
+              }
+              if(!list.isEmpty()){
+               boolean stable=found==list.size();found=list.size();
+               cb.emit("Совпадения ВК · "+found,list);
+               if(stable||scans>=12){done=true;h.removeCallbacksAndMessages(null);return;}
+              }
+              status="Нет подтверждённых совпадений. Поле поиска "+(o.optBoolean("field")?"найдено":"не найдено")+", элементов на странице "+o.optInt("total")+".";
+             }catch(Exception ignored){}
+             if(scans>=14){fail(status);return;}
+             h.postDelayed(this::scan,850);
+            });
+           }
+           public void close(){
+            done=true;h.removeCallbacksAndMessages(null);
+            if(web!=null){web.stopLoading();web.destroy();web=null;}
+           }
+           public static void play(Context c,Hit t){
+            String term=(t.artist+" "+t.title).trim();
+            if(t.link.isEmpty()){
+             c.startActivity(new Intent(c,Main.class).putExtra("term",term).putExtra("start",true));return;
+            }
+            Intent i=new Intent(Intent.ACTION_VIEW,Uri.parse(t.link)).setPackage("re.sova.five");
+            try{
+             if(i.resolveActivity(c.getPackageManager())!=null&&Route.pauseLocal()){c.startActivity(i);return;}
+            }catch(RuntimeException ignored){}
+            Toast.makeText(c,"Проверь Sova и отключи трансляцию",Toast.LENGTH_SHORT).show();
+           }
+          }
+          ''',encoding="utf8")
+          (dual/"VkWeb.java").write_text(r''' package com.music.bitchord.dual;
+
+          import android.app.*;
+          import android.content.*;
+          import android.graphics.*;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.view.*;
+          import android.webkit.*;
+          import android.widget.*;
+          import org.json.*;
+          import java.util.ArrayList;
+          import java.util.regex.*;
+
+          public final class VkWeb extends Activity {
+           static final String HOME="https://vk.ru/music";
+           static final Pattern SONG=Pattern.compile("https://(?:(?:m|www)\\.)?vk\\.(?:ru|com)/audio(-?[0-9]{1,19}_[0-9]{1,19}(?:_[A-Za-z0-9-]{1,128})?)/?(?:[?#][^\\s]*)?");
+           static final Pattern HOST=Pattern.compile("(?:(?:www|m|id|login|oauth|connect|idapp|accounts|reg)\\.)?vk\\.(?:com|ru)");
+           static String song(String value){
+            Matcher m=SONG.matcher(value.trim());return m.matches()?"https://vk.ru/audio"+m.group(1):null;
+           }
+           static boolean allowed(String value){
+            try{
+             java.net.URI u=new java.net.URI(value);
+             return "https".equals(u.getScheme())&&u.getHost()!=null&&HOST.matcher(u.getHost()).matches()&&u.getHost().equals(u.getRawAuthority());
+            }catch(Exception e){return false;}
+           }
+           WebView web;
+           TextView status;
+           String term;
+           int page;
+           public static void open(Context c,String q){
+            c.startActivity(new Intent(c,VkWeb.class).putExtra("query",q.trim()));
+           }
+           int dp(int d){return (int)(getResources().getDisplayMetrics().density*d+.5f);}
+           LinearLayout row(LinearLayout parent){
+            LinearLayout b=new LinearLayout(this);parent.addView(b,-1,-2);return b;
+           }
+           void button(LinearLayout row,String name,View.OnClickListener tap){
+            Button b=new Button(this);b.setText(name);b.setTextSize(13);b.setTextColor(0xffe6eefb);b.setAllCaps(false);
+            b.setBackgroundResource(android.R.drawable.list_selector_background);b.setPadding(dp(4),0,dp(4),0);
+            b.setOnClickListener(tap);row.addView(b,new LinearLayout.LayoutParams(0,dp(46),1));
+           }
+           void hint(String s){status.setText(s);}
+           void search(){
+            if(term.isEmpty()){web.loadUrl(HOME);return;}
+            web.loadUrl(Uri.parse(HOME).buildUpon().appendQueryParameter("q",term).build().toString());
+           }
+           @Override public void onCreate(Bundle state){
+            super.onCreate(state);
+            term=getIntent().getStringExtra("query");if(term==null)term="";
+            LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setBackgroundColor(0xff11151b);
+            root.setOnApplyWindowInsetsListener((v,i)->{v.setPadding(i.getSystemWindowInsetLeft(),i.getSystemWindowInsetTop(),i.getSystemWindowInsetRight(),i.getSystemWindowInsetBottom());return i;});
+            setContentView(root);
+            LinearLayout nav=row(root);
+            button(nav,"‹ BitChord",v->finish());
+            button(nav,"Музыка",v->web.loadUrl(HOME));
+            button(nav,"Мой запрос",v->search());
+            button(nav,"Помощь",v->help());
+            status=new TextView(this);status.setTextColor(0xffc7dcff);status.setTextSize(13);status.setPadding(dp(12),dp(3),dp(12),dp(6));root.addView(status,-1,-2);
+            web=new WebView(this);root.addView(web,new LinearLayout.LayoutParams(-1,0,1));
+            LinearLayout actions=row(root);
+            button(actions,"Список треков",v->list());
+            button(actions,"Ссылка → Sova",v->paste());
+            button(actions,"Плеер",v->player(false));
+            WebSettings w=web.getSettings();
+            w.setAllowFileAccess(false);w.setAllowContentAccess(false);w.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
+            w.setJavaScriptEnabled(true);w.setDomStorageEnabled(true);w.setMediaPlaybackRequiresUserGesture(true);
+            CookieManager.getInstance().setAcceptThirdPartyCookies(web,false);
+            web.setWebViewClient(new WebViewClient(){
+             @Override public boolean shouldOverrideUrlLoading(WebView v,WebResourceRequest r){
+              if(!r.isForMainFrame())return false;
+              String url=r.getUrl().toString(),track=song(url);
+              if(track!=null&&r.hasGesture()){confirm(track);return true;}
+              if(allowed(url))return false;
+              hint("Переход за пределы веб-версии ВК остановлен.");return true;
+             }
+             @Override public void onPageStarted(WebView v,String url,Bitmap icon){
+              page++;
+              if(!allowed(url)){v.stopLoading();hint("Недоступный адрес");return;}
+              hint(Uri.parse(url).getHost()+" · загрузка…");
+             }
+             @Override public void onPageFinished(WebView v,String url){
+              if(allowed(url))hint(Uri.parse(url).getHost()+" · "+(term.isEmpty()?"Найди песню и нажми «Список треков»":"Запрос BitChord: "+term));
+             }
+             @Override public void onReceivedError(WebView v,WebResourceRequest req,WebResourceError err){
+              if(req.isForMainFrame())hint("Страница не загрузилась. Нажми «Музыка» или открой плеер.");
+             }
+            });
+            web.setOnLongClickListener(v->{
+             WebView.HitTestResult hit=web.getHitTestResult();
+             if(hit==null||hit.getExtra()==null)return false;
+             String link=song(hit.getExtra());if(link==null)return false;confirm(link);return true;
+            });
+            search();
+           }
+           void player(boolean start){
+            startActivity(new Intent(this,Main.class).putExtra("term",term).putExtra("start",start));
+           }
+           void help(){
+            new AlertDialog.Builder(this).setTitle("Поиск на сайте ВК")
+             .setMessage("Вход в веб-версию отдельный от Sova. Если запрос не подставился, используй поиск на сайте. Под результатами нажми «Список треков». Если список пуст, скопируй ссылку через меню песни и нажми «Ссылка → Sova». Обычное нажатие на сайте может включить веб-плеер. Выход из аккаунта — через меню сайта.")
+             .setPositiveButton("Понятно",null)
+             .setNeutralButton("Скопировать запрос",(d,k)->getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("Поиск",term)))
+             .setNegativeButton("Поиск через Sova",(d,k)->player(!term.isEmpty())).show();
+           }
+           void paste(){
+            ClipboardManager c=getSystemService(ClipboardManager.class);
+            ClipData clip=c.getPrimaryClip();
+            CharSequence t=clip!=null&&clip.getItemCount()>0?clip.getItemAt(0).getText():null;
+            if(t!=null)for(String word:t.toString().split("\\s+")){
+             String link=song(word);if(link!=null){confirm(link);return;}
+            }
+            hint("Скопируй ссылку вида https://vk.ru/audio… в меню трека.");
+           }
+           void confirm(String link){
+            new AlertDialog.Builder(this).setTitle("Открыть трек в Sova?").setMessage("Воспроизведение может начаться сразу.")
+             .setNegativeButton("Отмена",null).setPositiveButton("Открыть",(d,k)->play(link)).show();
+           }
+           void play(String url){
+            String link=song(url);if(link==null)return;
+            Intent intent=new Intent(Intent.ACTION_VIEW,Uri.parse(link)).setPackage("re.sova.five");
+            if(intent.resolveActivity(getPackageManager())==null){hint("Sova V RE не принимает ссылку. Проверь установку.");return;}
+            if(!Route.pauseLocal()){hint("Отключи трансляцию или совместное прослушивание.");return;}
+            web.evaluateJavascript("document.querySelectorAll('audio,video').forEach(e=>e.pause())",null);
+            try{startActivity(intent);}catch(RuntimeException e){hint("Sova не смогла открыть ссылку.");}
+           }
+           static final String JS="(()=>{\n if(!/^https:\\/\\/(?:(?:www|m)\\.)?vk\\.(ru|com)\\/(music|audio|search)/.test(location.href))return [];\n const map=new Map();\n for(const el of document.querySelectorAll('a[href*=\"/audio\"],[data-full-id]')){\n  if(!el.getClientRects().length)continue;\n  const row=el.closest('[data-full-id],.audio_row,[class*=\"AudioRow\"],[class*=\"audio_item\"]')||el;\n  const a=el.matches('a')?el:row.querySelector('a[href*=\"/audio\"]');\n  const match=a&&a.href.match(/^https:\\/\\/(?:(?:m|www)\\.)?vk\\.(?:ru|com)\\/audio(-?\\d{1,19}_\\d{1,19})(_[a-zA-Z0-9-]{1,128})?\\/?(?:[?#].*)?$/);\n  const id=match?match[1]:row.getAttribute('data-full-id');\n  if(!id||!/^(-?\\d{1,19}_\\d{1,19})$/.test(id))continue;\n  const label=(row.innerText||el.getAttribute('aria-label')||el.title||'').replace(/\\s+/g,' ').trim().slice(0,140);\n  if(!label)continue;\n  const old=map.get(id);\n  if(!old||match&&match[2])map.set(id,['https://vk.ru/audio'+id+(match&&match[2]||''),label,!match]);\n  if(map.size>=80)break;\n }\n return [...map.values()];\n})()\n";
+           void list(){
+            String url=web.getUrl();
+            if(!allowed(url)||!url.matches("https://(?:(?:m|www)\\.)?vk\\.(?:ru|com)/(?:music|audio|search).*")){
+             hint("Сначала открой раздел музыки ВК и найди трек.");return;
+            }
+            int stamp=page;
+            web.evaluateJavascript(JS,raw->{
+             if(stamp!=page||isFinishing()||isDestroyed())return;
+             try{
+              JSONArray items=new JSONArray(raw);
+              ArrayList<String> labels=new ArrayList<>(),urls=new ArrayList<>();
+              for(int i=0;i<items.length()&&i<80;i++){
+               JSONArray row=items.getJSONArray(i);String link=song(row.getString(0));
+               if(link==null||urls.contains(link))continue;
+               urls.add(link);labels.add(row.getString(1)+(row.optBoolean(2)?"  ·  по ID":""));
+              }
+              if(labels.isEmpty()){hint("Ссылок нет. В меню песни скопируй ссылку и нажми «Ссылка → Sova».");return;}
+              new AlertDialog.Builder(this).setTitle("Открыть в Sova · "+labels.size())
+               .setItems(labels.toArray(new String[0]),(d,i)->play(urls.get(i))).setNegativeButton("Назад",null).show();
+             }catch(Exception e){hint("Не удалось прочитать список. Используй «Ссылка → Sova».");}
+            });
+           }
+           @Override public void onBackPressed(){if(web.canGoBack())web.goBack();else finish();}
+           @Override protected void onPause(){web.onPause();super.onPause();}
+           @Override protected void onResume(){super.onResume();web.onResume();}
+           @Override protected void onDestroy(){page++;((ViewGroup)web.getParent()).removeView(web);web.destroy();super.onDestroy();}
+          }
+          ''',encoding="utf8")
+          (dual/"VkResults.kt").write_text(r''' package com.music.bitchord.dual
+
+          import android.graphics.BitmapFactory
+          import androidx.compose.foundation.Image
+          import androidx.compose.foundation.background
+          import androidx.compose.foundation.clickable
+          import androidx.compose.foundation.layout.*
+          import androidx.compose.foundation.lazy.LazyColumn
+          import androidx.compose.foundation.lazy.items
+          import androidx.compose.foundation.shape.RoundedCornerShape
+          import androidx.compose.material3.*
+          import androidx.compose.runtime.*
+          import androidx.compose.ui.Alignment
+          import androidx.compose.ui.Modifier
+          import androidx.compose.ui.draw.clip
+          import androidx.compose.ui.graphics.asImageBitmap
+          import androidx.compose.ui.platform.LocalContext
+          import androidx.compose.ui.platform.LocalFocusManager
+          import androidx.compose.ui.text.style.TextOverflow
+          import androidx.compose.ui.unit.dp
+          import androidx.lifecycle.compose.LocalLifecycleOwner
+          import androidx.lifecycle.Lifecycle
+          import androidx.lifecycle.LifecycleEventObserver
+          import kotlinx.coroutines.Dispatchers
+          import kotlinx.coroutines.withContext
+
+          @Composable
+          fun VkResults(query: String, padding: PaddingValues) {
+              val context = LocalContext.current
+              val owner = LocalLifecycleOwner.current
+              val focus = LocalFocusManager.current
+              val colors = MaterialTheme.colorScheme
+              var revision by remember { mutableIntStateOf(0) }
+              var favorites by remember { mutableStateOf(false) }
+              var rows by remember { mutableStateOf<List<Shelf.Track>>(emptyList()) }
+              var loaded by remember { mutableStateOf(false) }
+              DisposableEffect(owner) {
+                  val observer = LifecycleEventObserver { _, event ->
+                      if (event == Lifecycle.Event.ON_RESUME) revision++
+                  }
+                  owner.lifecycle.addObserver(observer)
+                  onDispose { owner.lifecycle.removeObserver(observer) }
+              }
+              DisposableEffect(revision) {
+                  var active = true
+                  Shelf.snapshot(context) { list ->
+                      if (active) {
+                          rows = list
+                          loaded = true
+                      }
+                  }
+                  onDispose { active = false }
+              }
+              val term = query.trim()
+              var retry by remember { mutableIntStateOf(0) }
+              var online by remember(term, retry) { mutableStateOf<List<Inline.Hit>>(emptyList()) }
+              var message by remember(term, retry) { mutableStateOf("Ищу в ВК…") }
+              var resumed by remember { mutableStateOf(owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) }
+              DisposableEffect(owner) {
+                  val observer = LifecycleEventObserver { _, _ ->
+                      resumed = owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                  }
+                  owner.lifecycle.addObserver(observer)
+                  onDispose { owner.lifecycle.removeObserver(observer) }
+              }
+              DisposableEffect(term, resumed, retry) {
+                  val handler = android.os.Handler(android.os.Looper.getMainLooper())
+                  var request: Inline? = null
+                  if (term.length >= 2 && resumed) {
+                      message = "Ищу в ВК…"
+                      handler.postDelayed({
+                          request = Inline(context, term.take(160)) { status, matches ->
+                              message = status
+                              online = matches
+                          }
+                      }, 750L)
+                  }
+                  onDispose {
+                      handler.removeCallbacksAndMessages(null)
+                      request?.close()
+                  }
+              }
+              val shown = remember(rows, query, favorites) {
+                  rows.filter { (!favorites || it.fav) && Shelf.matches(it.term(), query) }
+              }
+              val play: (String) -> Unit = { term ->
+                  focus.clearFocus()
+                  if (!Route.open(context, term.trim(), true)) Route.open(context, term.trim())
+              }
+              val scroll = androidx.compose.foundation.lazy.rememberLazyListState()
+              LaunchedEffect(query, favorites) { scroll.scrollToItem(0) }
+              LazyColumn(
+                  state = scroll,
+                  modifier = Modifier.fillMaxSize(),
+                  contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp,
+                      bottom = padding.calculateBottomPadding() + 16.dp)
+              ) {
+                  item {
+                      Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                          Text(if (term.length < 2) "Введи от двух символов" else message,
+                              modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+                          TextButton(onClick = { focus.clearFocus(); VkWeb.open(context, "") }) {
+                              Text("Вход в ВК")
+                          }
+                      }
+                      if (term.length >= 2 && message.startsWith("Ищу")) LinearProgressIndicator(Modifier.fillMaxWidth())
+                      if (term.length < 2) Text("Запросы отправляются на сайт ВК. При первом запуске войди и вернись сюда.",
+                          color = colors.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                  }
+                  items(online) { hit ->
+                      Row(Modifier.fillMaxWidth().clickable { focus.clearFocus(); Inline.play(context, hit) }.padding(vertical = 7.dp),
+                          verticalAlignment = Alignment.CenterVertically) {
+                          Box(Modifier.size(50.dp).clip(RoundedCornerShape(10.dp)).background(colors.surfaceVariant),
+                              contentAlignment = Alignment.Center) {
+                              Text("♪")
+                              if (hit.image.isNotBlank()) coil3.compose.AsyncImage(model = hit.image, contentDescription = null,
+                                  modifier = Modifier.fillMaxSize(), contentScale = androidx.compose.ui.layout.ContentScale.Crop)
+                          }
+                          Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                              Text(hit.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                              val tag = when { hit.link.isBlank() -> "ВК · по названию"; hit.byId -> "ВК · по ID"; else -> "ВК" }
+                              Text(listOf(hit.artist, tag).filter { it.isNotBlank() }.joinToString(" · "),
+                                  maxLines = 2, overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant,
+                                  style = MaterialTheme.typography.bodySmall)
+                          }
+                          Text("▶", color = colors.primary)
+                      }
+                  }
+                  if (term.length >= 2) item {
+                      Row {
+                          TextButton(onClick = { retry++ }) { Text("Обновить") }
+                          TextButton(onClick = { focus.clearFocus(); VkWeb.open(context, query) }) { Text("Открыть сайт") }
+                      }
+                      if (online.isEmpty() && !message.startsWith("Ищу")) {
+                          FilledTonalButton(onClick = { play(query) }, modifier = Modifier.fillMaxWidth()) {
+                              Text("Найти одну песню через Sova")
+                          }
+                      }
+                  }
+                  item {
+                      Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                          Text("Моя музыка", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                          TextButton(onClick = { Route.open(context, query) }) { Text("Плеер и настройки") }
+                      }
+                      Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                          FilterChip(selected = !favorites, onClick = { favorites = false }, label = { Text("История") })
+                          FilterChip(selected = favorites, onClick = { favorites = true }, label = { Text("Избранное") })
+                      }
+                  }
+                  if (loaded && shown.isEmpty()) item {
+                      Text(when {
+                          query.isNotBlank() -> "В локальной истории совпадений нет."
+                          favorites -> "Нажми на звезду рядом с песней в истории."
+                          else -> "Введи название или исполнителя в строке сверху. Здесь появятся треки, которые плеер получит от Sova."
+                      }, color = colors.onSurfaceVariant, modifier = Modifier.padding(vertical = 18.dp))
+                  }
+                  items(shown, key = { it.id }) { track ->
+                      val image by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, track.id, revision) {
+                          value = withContext(Dispatchers.IO) {
+                              val file = track.art(context)
+                              if (file.isFile) BitmapFactory.decodeFile(file.path)?.asImageBitmap() else null
+                          }
+                      }
+                      Row(Modifier.fillMaxWidth().clickable { play(track.term()) }.padding(vertical = 6.dp),
+                          verticalAlignment = Alignment.CenterVertically) {
+                          Box(Modifier.size(50.dp).clip(RoundedCornerShape(10.dp)).background(colors.surfaceVariant),
+                              contentAlignment = Alignment.Center) {
+                              val art = image
+                              if (art != null) Image(art, null, Modifier.fillMaxSize()) else Text("♪")
+                          }
+                          Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                              Text(track.title, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                              Text(listOf("ВК", track.artist).filter { it.isNotBlank() }.joinToString(" · "),
+                                  maxLines = 1, overflow = TextOverflow.Ellipsis, color = colors.onSurfaceVariant,
+                                  style = MaterialTheme.typography.bodySmall)
+                          }
+                          IconButton(onClick = { Shelf.toggle(context, track.id) { revision++ } }) {
+                              Text(if (track.fav) "★" else "☆", style = MaterialTheme.typography.headlineSmall,
+                                  color = if (track.fav) colors.primary else colors.onSurfaceVariant)
+                          }
+                      }
+                  }
+                  if (shown.isNotEmpty()) item {
+                      Text("При повторном поиске по названию версия песни может отличаться.",
+                          style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant,
+                          modifier = Modifier.padding(vertical = 12.dp))
+                  }
+              }
+          }
+          ''',encoding="utf8")
+          (dual/"Shelf.java").write_text(r''' package com.music.bitchord.dual;
+
+          import android.content.Context;
+          import android.graphics.*;
+          import android.media.MediaMetadata;
+          import android.util.AtomicFile;
+          import android.view.View;
+          import android.widget.*;
+          import java.util.*;
+          import java.io.*;
+          import java.nio.charset.StandardCharsets;
+          import org.json.*;
+
+          public final class Shelf {
+           static final java.util.concurrent.ExecutorService io=java.util.concurrent.Executors.newSingleThreadExecutor();
+           static final android.os.Handler ui=new android.os.Handler(android.os.Looper.getMainLooper());
+           static final ArrayList<Track> songs=new ArrayList<>();
+           static boolean loaded;
+           static File folder(Context c){File f=new File(c.getNoBackupFilesDir(),"vk-shelf");f.mkdirs();return f;}
+           static AtomicFile index(Context c){return new AtomicFile(new File(folder(c),"list.json"));}
+           static String clean(CharSequence v){return v==null?"":v.toString().trim();}
+           static String norm(String text){return text.toLowerCase(Locale.ROOT).replace('ё','е').replaceAll("[^\\p{L}\\p{N}]+"," ").trim();}
+           static boolean matches(String text,String q){
+            String key=norm(text);
+            for(String word:norm(q).split(" "))if(!key.contains(word))return false;
+            return true;
+           }
+           static class Track {
+            String title,artist,id;boolean fav;
+            Track(String t,String a){title=t;artist=a;id=UUID.randomUUID().toString();}
+            String term(){return (artist+" "+title).trim();}
+            String key(){return (artist+"\n"+title).toLowerCase(Locale.ROOT);}
+            File art(Context c){return new File(folder(c),id+".jpg");}
+           }
+           static void load(Context c){
+            if(loaded)return;
+            loaded=true;
+            try{
+             JSONArray a=new JSONArray(new String(index(c).readFully(),StandardCharsets.UTF_8));
+             for(int i=0;i<a.length();i++){
+              JSONArray x=a.getJSONArray(i);Track t=new Track(x.getString(0),x.getString(1));
+              t.id=UUID.fromString(x.getString(2)).toString();t.fav=x.getBoolean(3);songs.add(t);
+             }
+            }catch(Exception ignored){}
+           }
+           static void save(Context c){
+            AtomicFile f=index(c);FileOutputStream stream=null;
+            try{
+             JSONArray a=new JSONArray();
+             for(Track t:songs)a.put(new JSONArray().put(t.title).put(t.artist).put(t.id).put(t.fav));
+             stream=f.startWrite();stream.write(a.toString().getBytes(StandardCharsets.UTF_8));f.finishWrite(stream);
+            }catch(Exception e){if(stream!=null)f.failWrite(stream);ui.post(()->Toast.makeText(c,"Не удалось сохранить историю",Toast.LENGTH_SHORT).show());}
+           }
+           static void record(Main m,MediaMetadata data){
+            android.media.MediaDescription d=data==null?null:data.getDescription();
+            Bitmap art=d==null?null:d.getIconBitmap();
+            if(art==null&&data!=null)art=data.getBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART);
+            m.cover.setImageBitmap(art);m.cover.setVisibility(art==null?View.GONE:View.VISIBLE);
+            if(d==null||!Main.prefs(m).getBoolean("rememberVk",true))return;
+            String title=clean(d.getTitle()),artist=clean(d.getSubtitle());
+            if(title.isEmpty())return;
+            String mark=title+"\n"+artist;
+            if(mark.equals(m.lastTrack)&&(m.hadArt||art==null))return;
+            m.lastTrack=mark;m.hadArt=art!=null;
+            Bitmap bitmap=art;Context c=m.getApplicationContext();
+            io.execute(()->{
+             load(c);Track t=new Track(title,artist);
+             for(Track x:songs)if(x.key().equals(t.key())){t=x;break;}
+             songs.remove(t);songs.add(0,t);
+             while(songs.size()>100){
+              int i=songs.size()-1;while(i>=0&&songs.get(i).fav)i--;
+              if(i<0)break;
+              songs.remove(i).art(c).delete();
+             }
+             if(bitmap!=null&&songs.contains(t))try(FileOutputStream out=new FileOutputStream(t.art(c))){
+              Bitmap.createScaledBitmap(bitmap,160,160,true).compress(Bitmap.CompressFormat.JPEG,82,out);
+             }catch(Exception ignored){}
+             save(c);ui.post(()->{if(!m.isDestroyed())m.renderShelf();});
+            });
+           }
+           static void setup(Main m){
+            LinearLayout b=m.card("Моя музыка · ВК","До 100 треков на этом устройстве. Запоминаются во время воспроизведения на этом экране. Повторный поиск по имени может выбрать другую версию.");
+            CheckBox saveBox=new CheckBox(m);saveBox.setText("Запоминать прослушанное");saveBox.setChecked(Main.prefs(m).getBoolean("rememberVk",true));m.add(b,saveBox,4);
+            saveBox.setOnCheckedChangeListener((v,on)->Main.prefs(m).edit().putBoolean("rememberVk",on).apply());
+            CheckBox fav=new CheckBox(m);fav.setText("Только избранное");m.add(b,fav,0);
+            fav.setOnCheckedChangeListener((v,on)->{m.onlyFav=on;m.limit=8;m.renderShelf();});
+            m.shelf=new LinearLayout(m);m.shelf.setOrientation(LinearLayout.VERTICAL);m.add(b,m.shelf,4);
+            m.button(b,"Очистить историю",v->new android.app.AlertDialog.Builder(m).setMessage("Удалить историю и миниатюры? Избранное останется.").setNegativeButton("Отмена",null).setPositiveButton("Очистить",(dlg,k)->io.execute(()->{
+             load(m);songs.removeIf(t->{if(t.fav)return false;t.art(m).delete();return true;});save(m);ui.post(m::renderShelf);
+            })).show());
+            m.query.addTextChangedListener(new android.text.TextWatcher(){
+             public void beforeTextChanged(CharSequence s,int a,int b,int c){}
+             public void onTextChanged(CharSequence s,int a,int b,int c){}
+             public void afterTextChanged(android.text.Editable s){m.limit=8;m.renderShelf();}
+            });m.renderShelf();
+           }
+           static void render(Main m){
+            if(m.isDestroyed())return;
+            int ticket=++m.revision,limit=m.limit;boolean fav=m.onlyFav;String q=m.query.getText().toString();
+            io.execute(()->{
+             load(m);ArrayList<Track> result=new ArrayList<>();ArrayList<Bitmap> images=new ArrayList<>();
+             for(Track t:songs)if((!fav||t.fav)&&matches(t.term(),q)){
+              result.add(t);if(result.size()>limit)break;
+              File f=t.art(m);images.add(f.isFile()?BitmapFactory.decodeFile(f.getPath()):null);
+             }
+             ui.post(()->{
+              if(m.isDestroyed()||ticket!=m.revision)return;
+              LinearLayout l=m.shelf;l.removeAllViews();
+              if(result.isEmpty())m.line(l,"Нет совпадений. Очисти строку поиска, чтобы увидеть все записи.",14,Main.MUTED);
+              for(int i=0;i<images.size();i++){
+               Track t=result.get(i);LinearLayout r=new LinearLayout(m);r.setGravity(android.view.Gravity.CENTER_VERTICAL);m.add(l,r,8);
+               ImageView im=new ImageView(m);im.setImageBitmap(images.get(i));im.setBackground(m.bg(Main.INK,8));r.addView(im,m.dp(46),m.dp(46));
+               TextView label=new TextView(m);label.setText(t.title+"\nВК · "+t.artist);label.setTextColor(Main.TEXT);label.setTextSize(15);label.setPadding(m.dp(10),m.dp(5),0,m.dp(5));r.addView(label,new LinearLayout.LayoutParams(0,-2,1));
+               r.setOnClickListener(v->{m.query.setText(t.term());m.search();m.scroll.smoothScrollTo(0,0);});
+               Button star=new Button(m);star.setText(t.fav?"★":"☆");star.setContentDescription(t.fav?"Убрать из избранного":"В избранное");star.setTextSize(21);star.setTextColor(Main.MINT);star.setPadding(0,0,0,0);r.addView(star,m.dp(52),m.dp(52));
+               star.setOnClickListener(v->io.execute(()->{t.fav=!t.fav;save(m);ui.post(m::renderShelf);}));
+              }
+              if(result.size()>limit)m.button(l,"Показать ещё",v->{m.limit+=8;m.renderShelf();});
+             });
+            });
+           }
+           public interface Result {void ready(List<Track> rows);}
+           public static void snapshot(Context context,Result result){
+            Context c=context.getApplicationContext();
+            io.execute(()->{
+             load(c);
+             List<Track> rows=new ArrayList<>();
+             for(Track t:songs){
+              Track copy=new Track(t.title,t.artist);copy.id=t.id;copy.fav=t.fav;rows.add(copy);
+             }
+             ui.post(()->result.ready(rows));
+            });
+           }
+           public static void toggle(Context context,String id,Runnable done){
+            Context c=context.getApplicationContext();
+            io.execute(()->{
+             load(c);
+             for(Track t:songs)if(t.id.equals(id)){t.fav=!t.fav;save(c);break;}
+             ui.post(done);
+            });
+           }
+          }
+          ''',encoding="utf8")
+          (dual/"Main.java").write_text(r''' package com.music.bitchord.dual;
+
+          import android.app.*;
+          import android.media.MediaMetadata;
+          import android.media.session.MediaSessionManager;
+          import android.service.notification.NotificationListenerService;
+          import android.provider.Settings;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.graphics.*;
+          import android.graphics.drawable.GradientDrawable;
+          import android.media.browse.MediaBrowser;
+          import android.media.session.MediaController;
+          import android.media.session.PlaybackState;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.view.*;
+          import android.widget.*;
+          import java.util.List;
+
+          public class Main extends Activity {
+           static final String PKG="re.sova.five";
+           static final int MINT=0xffffbaae, INK=0xff191315, TEXT=0xffedf6f3, MUTED=0xffb6c8c8;
+           LinearLayout page;
+           String version;
+           Handler ui=new Handler(Looper.getMainLooper());
+           MediaBrowser browser;
+           MediaController controller;
+           MediaController.Callback callback;
+           int dp(int n){return Math.round(n*getResources().getDisplayMetrics().density);}
+           GradientDrawable bg(int color,int r){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(r));return d;}
+           void add(LinearLayout box,View v,int gap){
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.topMargin=dp(gap);box.addView(v,lp);
+           }
+           TextView line(LinearLayout box,String text,int size,int color){
+            TextView v=new TextView(this);v.setText(text);v.setTextSize(size);v.setTextColor(color);v.setLineSpacing(dp(2),1);add(box,v,5);return v;
+           }
+           LinearLayout card(String title,String info){
+            LinearLayout b=new LinearLayout(this);b.setOrientation(LinearLayout.VERTICAL);b.setBackground(bg(0xff2e2124,18));
+            b.setPadding(dp(16),dp(11),dp(16),dp(17));add(page,b,14);line(b,title,19,TEXT).setTypeface(Typeface.DEFAULT_BOLD);
+            line(b,info,14,MUTED);return b;
+           }
+           Button button(LinearLayout box,String title,View.OnClickListener click){
+            Button b=new Button(this);b.setText(title);b.setAllCaps(false);b.setTextSize(15);b.setTextColor(INK);b.setBackground(bg(MINT,12));
+            b.setMinHeight(dp(48));b.setOnClickListener(click);add(box,b,10);return b;
+           }
+           EditText field(LinearLayout b,String hint,int id){
+            EditText e=new EditText(this);e.setId(id);e.setHint(hint);e.setTextColor(TEXT);e.setHintTextColor(MUTED);e.setTextSize(16);e.setSingleLine(true);
+            e.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO);add(b,e,6);return e;
+           }
+           public static class Access extends NotificationListenerService {}
+           void row(LinearLayout b,Button left,Button right){
+            b.removeView(left);b.removeView(right);LinearLayout r=new LinearLayout(this);
+            r.addView(left,new LinearLayout.LayoutParams(0,-2,1));
+            LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-2,1);lp.leftMargin=dp(8);r.addView(right,lp);add(b,r,9);
+           }
+           ComponentName access;
+           TextView song,mode,info,log,rights;
+           Button find,toggle,next,wake;
+           String pending="",resumeQuery="";
+           long resumeUntil,readyAt;
+           boolean warmed,retried;
+           MediaController source;
+
+           EditText query;
+           ScrollView scroll;
+           ImageView cover;
+           LinearLayout shelf;
+           int revision,limit=8;
+           boolean hadArt,onlyFav;
+           String lastTrack="";
+           void renderShelf(){Shelf.render(this);}
+           MediaSessionManager manager;
+           android.media.session.MediaSession.Token searchToken;
+           boolean visible,watching,waiting,submitted;
+           int generation,serial,prior=-99;
+           String before="",lastEvent="";
+           StringBuilder report=new StringBuilder();
+           final MediaSessionManager.OnActiveSessionsChangedListener listener=list->refresh();
+           final Runnable poll=new Runnable(){public void run(){if(visible){refresh();ui.postDelayed(this,1800);}}};
+           void note(String msg){
+            if(msg.equals(lastEvent))return;
+            lastEvent=msg;
+            report.append(msg).append('\n');
+            if(report.length()>3500)report.delete(0,report.indexOf("\n",800)+1);
+            log.setText(report.substring(Math.max(0,report.length()-470)));
+           }
+           boolean allowed(){try{return getSystemService(NotificationManager.class).isNotificationListenerAccessGranted(access);}catch(RuntimeException e){return false;}}
+           static SharedPreferences prefs(Context c){return c.getSharedPreferences("dualRoute",0);}
+           public static int mode(Context c){return prefs(c).getInt("mode",0);}
+           public static long waitMs(Context c){return prefs(c).getLong("wait",8000L);}
+           void choices(){
+            LinearLayout box=card("Источники музыки","Авто: если выбранный трек YouTube не стартовал, попробовать его в Sova. Только в открытом плеере. Версия записи может отличаться.");
+            String[] labels={"Авто · YouTube → VK","YouTube · без автозамены","Сначала VK · сразу играть по запросу"};
+            Button b=button(box,labels[mode(this)],v->{});
+            b.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Режим").setSingleChoiceItems(labels,mode(this),(dlg,k)->{
+             prefs(this).edit().putInt("mode",k).apply();b.setText(labels[k]);dlg.dismiss();
+            }).show());
+            Button delay=button(box,"Ожидание: "+waitMs(this)/1000+" с",v->{});
+            delay.setOnClickListener(v->new AlertDialog.Builder(this).setTitle("Автозамена при загрузке").setItems(new String[]{"5 секунд","8 секунд","12 секунд","20 секунд"},(dlg,k)->{
+             long t=new long[]{5,8,12,20}[k];prefs(this).edit().putLong("wait",t*1000L).apply();delay.setText("Ожидание: "+t+" с");
+            }).show());
+            button(box,"Настройки ByeDPI",v->{try{startActivity(new Intent().setClassName(this,"io.github.romanvht.byedpi.core.LabActivity"));}catch(Exception ex){note("Настройки недоступны");}});
+            line(box,"Ручной поиск VK выше доступен во всех режимах. Sova V RE должна быть установлена.",14,MUTED);
+           }
+           public void onCreate(Bundle state){
+            super.onCreate(state);access=new ComponentName(this,Access.class);manager=getSystemService(MediaSessionManager.class);
+            scroll=new ScrollView(this);page=new LinearLayout(this);page.setOrientation(LinearLayout.VERTICAL);
+            page.setPadding(dp(18),dp(12),dp(18),dp(38));scroll.addView(page);setContentView(scroll);page.setBackgroundColor(INK);
+            line(page,"BITCHORD     /     ИСТОЧНИКИ",12,MINT).setLetterSpacing(.15f);
+            line(page,"VK Музыка",30,TEXT).setTypeface(Typeface.DEFAULT_BOLD);
+            try{PackageInfo p=getPackageManager().getPackageInfo(PKG,0);version="VK "+p.versionName+" ("+p.versionCode+")";}
+            catch(Exception e){version="Sova V RE не найдена";}
+            line(page,version+"   •   Android "+Build.VERSION.RELEASE,14,MUTED);
+            LinearLayout a=card("Найти в Sova","Введи исполнителя и название. Sova сама выбирает запись и запускает её.");
+            query=field(a,"Исполнитель и трек",101);
+            query.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+            query.setOnEditorActionListener((v,id,event)->{if(id==3){search();return true;}return false;});
+            find=button(a,"Найти и включить",v->search());
+            info=line(a,"Поиск готов",14,MINT);
+            wake=button(a,"Открыть Sova и повторить при возврате",v->openSova());
+            wake.setVisibility(View.GONE);
+            LinearLayout b=card("Плеер","Управление подключается автоматически.");
+            cover=new ImageView(this);cover.setVisibility(View.GONE);cover.setScaleType(ImageView.ScaleType.FIT_CENTER);b.addView(cover,-1,dp(180));
+            song=line(b,"",19,TEXT);mode=line(b,"",14,MINT);
+            toggle=button(b,"Пауза / пуск",v->command(false));next=button(b,"Следующая",v->command(true));row(b,toggle,next);
+            Shelf.setup(this);
+            button(page,"Аккаунт и режим офлайн в Sova",v->{
+             Intent app=getPackageManager().getLaunchIntentForPackage(PKG);
+             if(app!=null)try{startActivity(app);return;}catch(Exception ignored){}
+             info.setText("Открой Sova V RE вручную");
+            });
+            line(page,"Вход и видимость в сети настраиваются в Sova V RE. BitChord не меняет статус ВК.",14,MUTED);
+            choices();
+            LinearLayout d=card("Доступ к плееру","Для управления нужен системный доступ к уведомлениям. Он широкий и необязателен. Приложение не читает текст уведомлений для управления музыкой.");
+            rights=line(d,"",14,MINT);
+            button(d,"Настройки доступа Android",v->{
+             try{startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));}
+             catch(RuntimeException e){Toast.makeText(this,"Настройки недоступны",Toast.LENGTH_SHORT).show();}
+            });
+            line(d,"Выбери BitChord VK Search. После проверки отключи доступ. Если Android блокирует его, оставь выключенным.",14,MUTED);
+            LinearLayout e=card("Отчёт","Только состояния и команды, без запросов и названий песен.");
+            log=line(e,"",13,MUTED);
+            button(e,"Скопировать отчёт",v->{
+             getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("BitChord VK Search","BitChord VK Search · Android "+Build.VERSION.RELEASE+" · "+version+"\n"+report));
+             Toast.makeText(this,"Отчёт скопирован",Toast.LENGTH_SHORT).show();
+            });
+            if(state!=null){
+             report.append(state.getString("log",""));
+             resumeQuery=state.getString("resumeQuery","");
+             resumeUntil=state.getLong("resumeUntil");
+            }
+            controls(false);
+            if(state==null){
+             String term=getIntent().getStringExtra("term");
+             if(term!=null)query.setText(term);
+             if(getIntent().getBooleanExtra("start",false)&&term!=null&&!term.isEmpty())query.post(()->{if(visible)search();});
+            }
+           }
+           void controls(boolean on){
+            for(Button b:new Button[]{toggle,next}){b.setEnabled(on);b.setAlpha(on?1f:.38f);}
+           }
+           void closeSearch(){
+            generation++;waiting=false;submitted=false;source=null;readyAt=0;
+            find.setEnabled(true);find.setAlpha(1f);
+            if(browser!=null)try{browser.disconnect();}catch(RuntimeException ignored){}
+            browser=null;before="";
+           }
+           void endSearch(String msg){
+            closeSearch();pending="";info.setText(msg);note(msg);if(visible)refresh();
+           }
+           void failure(String msg){
+            boolean retry=StartPolicy.retry(visible,!pending.isEmpty(),submitted,retried);
+            closeSearch();
+            if(retry){
+             retried=true;note("А · повтор подключения");info.setText("Повторяю подключение…");
+             final int id=generation;
+             ui.postDelayed(()->{if(id==generation&&visible&&!pending.isEmpty())connect();},900);return;
+            }
+            pending="";info.setText(msg);note(msg);wake.setVisibility(View.VISIBLE);
+           }
+           void openSova(){
+            String q=query.getText().toString().trim();
+            if(q.isEmpty()){query.setError("Введи название");return;}
+            Intent i=getPackageManager().getLaunchIntentForPackage(PKG);
+            if(i==null){info.setText("Не удалось открыть Sova. Запусти её вручную.");return;}
+            closeSearch();pending="";resumeQuery=q;resumeUntil=SystemClock.elapsedRealtime()+60000;
+            Toast.makeText(this,"Дождись загрузки Sova и вернись в BitChord",Toast.LENGTH_LONG).show();
+            try{startActivity(i);}catch(RuntimeException e){resumeQuery="";info.setText("Не удалось открыть Sova");}
+           }
+           void search(){
+            if(!pending.isEmpty())return;
+            String q=query.getText().toString().trim();if(q.isEmpty()){query.setError("Введи название");return;}
+            getSystemService(android.view.inputmethod.InputMethodManager.class).hideSoftInputFromWindow(query.getWindowToken(),0);
+            pending=q;retried=false;wake.setVisibility(View.GONE);find.setEnabled(false);find.setAlpha(.5f);
+            if(source!=null)sendWhenReady();else if(browser==null)connect();else info.setText("Жду сервис Sova…");
+           }
+           void sendWhenReady(){
+            if(pending.isEmpty()||source==null||submitted)return;
+            final int id=generation;
+            info.setText("Подготовка поиска…");
+            ui.postDelayed(()->{
+             if(id!=generation||submitted||pending.isEmpty()||source==null)return;
+             if(!visible){pending="";closeSearch();return;}
+             try{
+              refresh();before=controller==null?"":title(controller);
+              submitted=true;waiting=true;
+              if(!Route.pauseLocal()){endSearch("Сначала выйди из совместного прослушивания или трансляции");return;}
+              source.getTransportControls().playFromSearch(pending,new Bundle());
+              note("А · запрос отправлен");info.setText("Жду плеер Sova…");
+              ui.postDelayed(()->{if(id==generation&&waiting)failure("Смена трека не подтверждена. Если звука нет, открой Sova ниже.");},10000);
+             }catch(RuntimeException ex){failure("А · "+ex.getClass().getSimpleName());}
+            },Math.max(0,readyAt-SystemClock.elapsedRealtime()));
+           }
+           void connect(){
+            if(browser!=null)return;
+            final int g=++generation;
+            info.setText("Подключаю сервис Sova…");note("А · подключение");
+            try{
+             browser=new MediaBrowser(this,new ComponentName(PKG,"com.vkontakte.android.auto.MusicAndroidAutoMediaService"),new MediaBrowser.ConnectionCallback(){
+              public void onConnectionFailed(){if(g==generation)failure("А · подключение отклонено");}
+              public void onConnectionSuspended(){if(g==generation)failure("А · соединение прервано");}
+              public void onConnected(){
+               if(g!=generation)return;
+               try{
+                searchToken=browser.getSessionToken();
+                source=new MediaController(Main.this,searchToken);
+                if(!PKG.equals(source.getPackageName())){failure("А · другой пакет");return;}
+                readyAt=SystemClock.elapsedRealtime()+(warmed?0:1700);warmed=true;
+                note("А · сервис подключён");info.setText("Сервис Sova подключён");
+                sendWhenReady();
+                ui.postDelayed(()->{if(g==generation&&pending.isEmpty()){closeSearch();info.setText("Поиск готов");}},30000);
+               }catch(RuntimeException ex){failure("А · "+ex.getClass().getSimpleName());}
+              }
+             },null);
+             browser.connect();ui.postDelayed(()->{if(g==generation&&source==null)failure("А · нет подключения за 8 с");},8000);
+            }catch(RuntimeException ex){failure("А · "+ex.getClass().getSimpleName());}
+           }
+           int code(MediaController c){PlaybackState s=c.getPlaybackState();return s==null?-1:s.getState();}
+           String name(int state){
+            switch(state){case 0:return "неактивно";case 1:return "остановлено";case 2:return "пауза";case 3:return "играет";case 6:return "загрузка";case 7:return "ошибка";case -1:return "нет статуса";default:return "статус "+state;}
+           }
+           String title(MediaController c){
+            MediaMetadata m=c.getMetadata();if(m==null)return "";
+            CharSequence t=m.getDescription().getTitle(),a=m.getDescription().getSubtitle();
+            return t==null?"":t.toString()+(a==null?"":" · "+a);
+           }
+           void unbindPlayer(){
+            if(controller!=null&&callback!=null)try{controller.unregisterCallback(callback);}catch(RuntimeException ignored){}
+            controller=null;callback=null;prior=-99;cover.setVisibility(View.GONE);controls(false);song.setText("Нет активного плеера");
+           }
+           void bindPlayer(MediaController c){
+            if(controller!=null&&controller.getSessionToken().equals(c.getSessionToken()))return;
+            unbindPlayer();controller=c;
+            callback=new MediaController.Callback(){
+             public void onSessionDestroyed(){if(controller==c){unbindPlayer();ui.postDelayed(()->{if(visible)refresh();},350);}}
+             public void onPlaybackStateChanged(PlaybackState p){if(controller==c&&visible)refresh();}
+             public void onMetadataChanged(MediaMetadata m){if(controller==c&&visible)refresh();}
+            };
+            c.registerCallback(callback,ui);note("Б · подключён плеер Sova");
+           }
+           void refresh(){
+            if(!visible)return;
+            boolean granted=allowed();
+            rights.setText(granted?"Доступ включён":"Доступ выключен · работает только поиск");
+            if(!granted){unbindPlayer();mode.setText("Б · требуется доступ");return;}
+            try{
+             if(!watching){try{manager.addOnActiveSessionsChangedListener(listener,access,ui);watching=true;}catch(RuntimeException ignored){}}
+             MediaController chosen=null;int best=-1;
+             for(MediaController c:manager.getActiveSessions(access)){
+              if(!PKG.equals(c.getPackageName()))continue;
+              boolean same=c.getSessionToken().equals(searchToken);
+              int val=Rank.score(same,browser!=null,code(c),!title(c).isEmpty(),controller!=null&&c.getSessionToken().equals(controller.getSessionToken()));
+              if(val>best){chosen=c;best=val;}
+             }
+             if(chosen==null){unbindPlayer();mode.setText("Б · жду воспроизведения в Sova");return;}
+             bindPlayer(chosen);int now=code(controller);String label=title(controller);
+             if(now==3)Shelf.record(this,controller.getMetadata());
+             song.setText(label.isEmpty()?"Название не передаётся":label);
+             mode.setText("Б · "+name(now));
+             if(now!=prior){prior=now;note("Б · "+name(now));}
+             toggle.setText(now==3?"Пауза":now==2||now==1?"Продолжить":"Пауза / пуск");controls(true);
+             if(waiting&&now==3&&!label.isEmpty()&&!label.equals(before)){
+              waiting=false;int id=generation;
+              info.setText("Плеер передал новое название");
+              ui.postDelayed(()->{if(id==generation)endSearch("Б · играет трек с новым названием");},600);
+             }
+            }catch(RuntimeException e){unbindPlayer();mode.setText("Б · нет связи");note("Б · "+e.getClass().getSimpleName());}
+           }
+           void command(boolean skip){
+            refresh();if(controller==null)return;
+            try{
+             final int id=++serial;
+             int state=code(controller);String old=title(controller);
+             MediaController.TransportControls t=controller.getTransportControls();
+             if(skip){note("Команда · далее");t.skipToNext();}
+             else if(state==3){note("Команда · пауза");t.pause();}
+             else if(state==1||state==2){note("Команда · пуск");t.play();}
+             else{note("Команда · пуск / пауза");for(int k=0;k<2;k++)controller.dispatchMediaButtonEvent(new KeyEvent(k,85));}
+             ui.postDelayed(()->{
+              if(!visible||serial!=id)return;
+              refresh();if(controller==null){note("Б · плеер исчез");return;}
+              try{String cur=title(controller);note("Б · "+name(state)+" → "+name(code(controller))+(skip?(cur.isEmpty()||old.isEmpty()?" · нет названия":cur.equals(old)?" · прежнее название":" · новое название"):""));}
+              catch(RuntimeException e){note("Б · нет подтверждения");}
+             },skip?3500:1500);
+            }catch(RuntimeException e){note("Команда · "+e.getClass().getSimpleName());}
+           }
+           protected void onResume(){super.onResume();visible=true;ui.removeCallbacks(poll);poll.run();
+            if(!resumeQuery.isEmpty()){
+             String saved=resumeQuery;resumeQuery="";
+             if(SystemClock.elapsedRealtime()<resumeUntil&&(controller==null||prior!=3)){
+              query.setText(saved);note("Возврат из Sova");search();
+             }else{info.setText("Проверь, что играет. Для повтора нажми «Найти и включить».");}
+            }else if(!warmed&&controller==null&&browser==null&&pending.isEmpty()&&getIntent().getBooleanExtra("start",false))connect();
+           }
+           protected void onStop(){
+            visible=false;if(!submitted){pending="";closeSearch();}ui.removeCallbacks(poll);if(watching)try{manager.removeOnActiveSessionsChangedListener(listener);}catch(RuntimeException ignored){}
+            watching=false;unbindPlayer();super.onStop();
+           }
+           protected void onSaveInstanceState(Bundle b){super.onSaveInstanceState(b);b.putString("log",report.toString());b.putString("resumeQuery",resumeQuery);b.putLong("resumeUntil",resumeUntil);}
+           protected void onDestroy(){visible=false;ui.removeCallbacksAndMessages(null);closeSearch();unbindPlayer();super.onDestroy();}
+          }
+          class Rank {
+           static int score(boolean same,boolean connected,int state,boolean title,boolean current){
+            if(same)return !connected && (state==2||state==3)?1:-1;
+            return (state==3?50:state==2?35:state==6?25:5)+(title?5:0)+(current?1:0);
+           }
+          }
+
+          class StartPolicy {
+           static boolean retry(boolean visible,boolean pending,boolean submitted,boolean retried){
+            return visible && pending && !submitted && !retried;
+           }
+          }
+          ''',encoding="utf8")
+          (dual/"Route.kt").write_text(r''' package com.music.bitchord.dual
+
+          import android.app.Activity
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Handler
+          import android.os.Looper
+          import androidx.media3.common.Player
+          import com.music.bitchord.data.listentogether.ListenTogether
+          import com.music.bitchord.playback.cast.CastController
+          import java.lang.ref.WeakReference
+
+          object Route {
+              private var screen: WeakReference<Activity>? = null
+              private var local: WeakReference<Player>? = null
+              private val handler = Handler(Looper.getMainLooper())
+              private var ticket = 0L
+              private val youtube = Regex("[A-Za-z0-9_-]{11}")
+              fun front(activity: Activity) { screen = WeakReference(activity) }
+              fun leave(activity: Activity) {
+                  if (screen?.get() === activity) { screen = null; ticket++ }
+              }
+              fun bind(player: Player?) { local = player?.let { WeakReference(it) } }
+              private fun foreground() = screen?.get()?.takeUnless { it.isFinishing || it.isDestroyed }
+              private fun shared() = ListenTogether.state.value.inParty || CastController.state.value.casting
+              @JvmStatic fun pauseLocal(): Boolean {
+                  if (shared()) return false
+                  local?.get()?.let { if (it.playWhenReady) it.pause() }
+                  return true
+              }
+              fun installed(ctx: Context) = ctx.packageManager.getLaunchIntentForPackage("re.sova.five") != null
+              fun open(ctx: Context, text: String = "", start: Boolean = false): Boolean {
+                  if (start && (shared() || !installed(ctx))) return false
+                  return runCatching {
+                      ctx.startActivity(Intent(ctx, Main::class.java).putExtra("term",text)
+                          .putExtra("start",start))
+                      true
+                  }.getOrDefault(false)
+              }
+              fun fromSearch(text: String): Boolean {
+                  val ctx = foreground() ?: return false
+                  return Main.mode(ctx) == 2 && open(ctx,text,true)
+              }
+              fun fromSong(id: String, title: String, artist: String): Boolean {
+                  if (!youtube.matches(id)) return false
+                  val ctx = foreground() ?: return false
+                  return Main.mode(ctx) == 2 && open(ctx,"$artist $title".trim(),true)
+              }
+              fun watch(p: Player?) {
+                  val tag = ++ticket
+                  if (p == null || !p.playWhenReady || p.playbackState != Player.STATE_BUFFERING ||
+                      p.currentPosition > 1500L || p.isPlaying) return
+                  val id = p.currentMediaItem?.mediaId ?: return
+                  val ctx = foreground() ?: return
+                  if (!youtube.matches(id) || Main.mode(ctx) != 0 || shared() || !installed(ctx)) return
+                  handler.postDelayed({
+                      if (tag == ticket && p.playbackState == Player.STATE_BUFFERING &&
+                          p.currentMediaItem?.mediaId == id) fallback(p)
+                  }, Main.waitMs(ctx))
+              }
+              fun fallback(p: Player): Boolean {
+                  val ctx = foreground() ?: return false
+                  val item = p.currentMediaItem ?: return false
+                  if (!p.playWhenReady || p.currentPosition > 1500L || !youtube.matches(item.mediaId) ||
+                      Main.mode(ctx) != 0 || shared() || !installed(ctx)) return false
+                  val title = item.mediaMetadata.title?.toString()?.trim().orEmpty()
+                  if (title.isBlank()) return false
+                  val artist = item.mediaMetadata.artist?.toString().orEmpty()
+                  ticket++
+                  if (!open(ctx,"$artist $title".trim(),true)) return false
+                  p.pause()
+                  return true
+              }
+          }
+          ''',encoding="utf8")
+
+          screen=b/"sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/screens/SearchScreen.kt"
+          edit(screen,"visible = query.isEmpty(),","visible = true,")
+          edit(screen,"sourceSwitcher: (@Composable () -> Unit)? = null,", """sourceSwitcher: (@Composable () -> Unit)? = null,
+              vkContent: (@Composable () -> Unit)? = null,""")
+          edit(screen,"if (results != null && !suggesting && !searchingLibrary && !searchingAddons)", "if (vkContent == null && results != null && !suggesting && !searchingLibrary && !searchingAddons)")
+          edit(screen,"""        LazyColumn(
+                      state = listState,""", """        if (vkContent != null) {
+                      vkContent()
+                      return@Column
+                  }
+                  LazyColumn(
+                      state = listState,""")
+          pill=b/"sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/components/PillSegmentedControl.kt"
+          edit(pill,"val labelPadding = with(density) { LABEL_PADDING.toPx() }", """val labelPadding = with(density) {
+                      (if (options.size == 4 && options.last() == "ВК") 9.dp else LABEL_PADDING).toPx()
+                  }""")
+          main=root/"MainActivity.kt"
+          vm=root/"ui/MainViewModel.kt"
+          service=root/"playback/PlaybackService.kt"
+          settings=root/"ui/screens/SettingsSheet.kt"
+          R="com.music.bitchord.dual.Route"
+          def insert(f,key,after):
+              edit(f,key,key+after.replace("ROUTE",R))
+          insert(main,"class MainActivity : AppCompatActivity() {","""
+              override fun onResume() { super.onResume(); ROUTE.front(this) }
+              override fun onPause() { ROUTE.leave(this); super.onPause() }
+          """)
+          insert(main,"val controller = rememberMediaController()","""
+              androidx.compose.runtime.SideEffect { ROUTE.bind(controller) }""")
+          insert(main,"if (allSongs.getOrNull(allIndex)?.isUnresolvedSpotify == true) return","""
+                  val dualPick = allSongs.getOrNull(allIndex)
+                  if (dualPick != null && dualPick.localUri == null &&
+                      ROUTE.fromSong(dualPick.videoId, dualPick.title, dualPick.artist)) return""")
+          edit(vm,"enum class SearchSource { YOUTUBE, LIBRARY, ADDONS }","enum class SearchSource { YOUTUBE, LIBRARY, ADDONS, VK }")
+          insert(vm,"SearchSource.LIBRARY -> loadLibrarySongs()", """
+                      SearchSource.VK -> Unit""")
+          insert(vm,"fun submitSearch() {","""
+                  if (_searchSource.value == SearchSource.VK) return""")
+          insert(main,"stringResource(R.string.search_source_addons),","""
+                                                      "ВК",""")
+          edit(main,"sourceSwitcher = {","""vkContent = if (searchSource == SearchSource.VK) (@androidx.compose.runtime.Composable {
+                                              com.music.bitchord.dual.VkResults(query, listPadding)
+                                          }) else null,
+                                          sourceSwitcher = {""")
+          edit(main, """onSubmit = viewModel::submitSearch,
+                                          focusRequester = searchFieldFocus,""", """onSubmit = {
+                                              if (searchSource == SearchSource.VK) {
+                                                  (context as? android.app.Activity)?.currentFocus?.clearFocus()
+                                              } else viewModel.submitSearch()
+                                          },
+                                          focusRequester = searchFieldFocus,""")
+          edit(main,"placeholder = org.jetbrains.compose.resources.stringResource("+chr(10)+"                                    if (searchSource == SearchSource.LIBRARY)", """placeholder = if (searchSource == SearchSource.VK) "Исполнитель или трек в ВК" else org.jetbrains.compose.resources.stringResource(
+                                              if (searchSource == SearchSource.LIBRARY)""")
+          insert(settings,"val accountTitle = stringResource(R.string.account_integrations)","""
+                          row("Источники музыки", "VK", "Sova", "ByeDPI") {
+                              SettingsRow(
+                                  icon = SfIcons.Wifi,
+                                  title = "Источники музыки",
+                                  subtitle = "YouTube, VK Музыка и ByeDPI",
+                                  onClick = { ROUTE.open(context) },
+                              )
+                          }""")
+          insert(vm,"if (q.isEmpty() || _searchSource.value == SearchSource.LIBRARY) return","""
+                  if (_searchSource.value == SearchSource.YOUTUBE && ROUTE.fromSearch(q)) return""")
+          for signature in ["override fun onPlaybackStateChanged(state: Int) {","override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {","override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {"]:
+              insert(service,signature,"\n            ROUTE.watch(player)")
+          edit(service,"recoverFrom(error, exoPlayer)", "if (!"+R+".fallback(exoPlayer)) recoverFrom(error, exoPlayer)")
+          insert(service,"override fun onDestroy() {","\n        ROUTE.watch(null)")
+      - name: Archive modified source
+        run: tar --exclude=.git -czf source.tar.gz b
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BitChord-VK-Search-source-${{ inputs.mode }}
+          path: source.tar.gz
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build debug APK
+        working-directory: b
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "cmake;3.22.1" "platforms;android-36"
+          if [ ! -s "$ANDROID_HOME/platforms/android-37/android.jar" ]; then
+            curl -fsSL --retry 3 https://dl.google.com/android/repository/platform-37.0_r02.zip -o "$RUNNER_TEMP/sdk37.zip"
+            echo "840b23e827f96e64aea4c89a1194aac3dc5f6bad37edb231c5c795d890330e8d  $RUNNER_TEMP/sdk37.zip" | sha256sum -c -
+            unzip -q "$RUNNER_TEMP/sdk37.zip" -d "$RUNNER_TEMP/sdk37"
+            platform="$RUNNER_TEMP/sdk37/android-37.0"
+            # Legacy SDK layout for the project's Android Gradle plugin 8.10.1
+            sed -i 's/^AndroidVersion.ApiLevel=37[.]0$/AndroidVersion.ApiLevel=37/' "$platform/source.properties"
+            mkdir -p "$ANDROID_HOME/platforms/android-37"
+            cp -a "$platform/." "$ANDROID_HOME/platforms/android-37/"
+          fi
+          test -s "$ANDROID_HOME/platforms/android-37/android.jar"
+          chmod +x gradlew
+          ./gradlew :app:assembleDevDebug --no-daemon --stacktrace --max-workers=2
+      - name: Verify native libraries and signature
+        run: |
+          set -eu
+          apk=$(find b/app/build/outputs/apk/dev/debug -iname '*universal*.apk' -print -quit)
+          test -s "$apk"
+          cp "$apk" BitChord-VK-Search.apk
+          unzip -Z1 "$apk" > entries
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            grep -Fx "lib/$abi/libbyedpi.so" entries
+          done
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -1)
+          "$signer" verify --verbose "$apk"
+          sha256sum BitChord-*.apk > SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BitChord-VK-Search-${{ inputs.mode }}
+          path: |
+            BitChord-*.apk
+            SHA256.txt
+          if-no-files-found: error
