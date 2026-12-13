@@ -862,6 +862,7 @@ jobs:
           }
           ''',encoding="utf8")
 
+          edit(b/"sharedUi/src/jvmSharedMain/kotlin/com/music/bitchord/ui/screens/SearchScreen.kt", "visible = query.isEmpty(),", "visible = true,")
           main=root/"MainActivity.kt"
           vm=root/"ui/MainViewModel.kt"
           service=root/"playback/PlaybackService.kt"
@@ -894,13 +895,16 @@ jobs:
                                               androidx.compose.ui.viewinterop.AndroidView(
                                                   factory = { ctx -> android.widget.TextView(ctx).apply {
                                                       setTextSize(14f)
+                                                      setMaxLines(3)
+                                                      setEllipsize(android.text.TextUtils.TruncateAt.END)
                                                       setPadding(16, 8, 16, 12)
                                                   } },
                                                   update = { view ->
                                                       view.setOnClickListener { ROUTE.open(context, query) }
                                                       com.music.bitchord.dual.Shelf.suggest(view, query)
                                                   }
-                                              )""")
+                                              )
+                                              if (query.isEmpty())""")
           insert(main,"onSelect = { index -> onSearchSourceChange(SearchSource.entries[index]) },\n                                    )","\n                                    }")
           insert(settings,"val accountTitle = stringResource(R.string.account_integrations)","""
                           row("Источники музыки", "VK", "Sova", "ByeDPI") {
